@@ -1,10 +1,24 @@
 package metric
 
+// Function index: L106 hasAnyTable L112 normalizedComplete L116 normalizedColumnsComplete
+// L121 needsRestructure L131 inspectSchema L196 mysqlLegacySourceTables L208 mysqlLegacyBackupTables
+// L217 tableColumnsExist L225 columnsExist L243 expectedNormalizedForeignKeys
+// L252 normalizedForeignKeysExist L265 normalizedForeignKeyExists L324 LegacyStorageSize
+// L367 NeedsRestructure L381 Restructure L498 rebuildNormalizedSchema L565 copyNormalizedRollups
+// L658 DiscardHistory L734 discardNormalizedHistory L814 normalizedHistoryRowCount
+// L833 removeObsoleteRawTables L887 validateNormalizedRestructure L989 validateRestructurePrefix
+// L1003 readDefinitionsForShape L1013 readLegacyDefinitions L1039 legacyRowCount L1058 legacyMetricRowCounts
+// L1098 advanceRestructureMetric L1110 copyLegacyPoints L1186 copyLegacyRollups
+// L1287 writeRestructureRollupGroupTx L1340 rebuildDailyRollups L1398 dropNormalizedTables
+// L1407 replaceLegacyTables L1442 replaceLegacyMySQLTables L1492 finishInterruptedMySQLIndexes
+// L1499 renameMySQLRebuildIndexes L1530 tableExists L1541 renameTableSQL L1550 isMissingTableError
+// L1557 isMissingColumnError
+
 import (
 	"context"
 	"database/sql"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 )
@@ -1241,7 +1255,7 @@ func (s *Store) copyLegacyRollups(ctx context.Context, shadow *Store, remaining 
 			for key := range groups {
 				groupKeys = append(groupKeys, key)
 			}
-			sort.Strings(groupKeys)
+			slices.Sort(groupKeys)
 			for _, key := range groupKeys {
 				item := groups[key]
 				if _, err := shadow.writeRestructureRollupGroupTx(ctx, item, cache, tx); err != nil {

@@ -1,9 +1,11 @@
 package metric
 
+// Function index: L17 ReplaceRollupPoints L102 RebuildCoarserRollups L162 hasRollupTier
+
 import (
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 	"time"
 )
 
@@ -72,7 +74,7 @@ func (s *Store) ReplaceRollupPoints(ctx context.Context, interval time.Duration,
 	for key := range groups {
 		groupKeys = append(groupKeys, key)
 	}
-	sort.Strings(groupKeys)
+	slices.Sort(groupKeys)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

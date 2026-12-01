@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"time"
 )
@@ -123,7 +124,6 @@ func prepareMetricPoints(points []Point) ([]preparedMetricPoint, error) {
 		if err := point.Validate(); err != nil {
 			return nil, fmt.Errorf("point %d (metric %q, entity %q): %w", i, point.MetricName, point.EntityID, err)
 		}
-		point = point.normalized()
 		tagsHash, tagsJSON, err := tagsFingerprint(point.Tags)
 		if err != nil {
 			return nil, err
@@ -259,16 +259,15 @@ func (p *rawBatchPoints) Swap(i, j int) {
 }
 
 func (p *rawBatchPoints) grow(additional int) {
-	if additional <= cap(p.points)-len(p.points) {
+	if additional <= cap(p.points)-len(p.points) && additional <= cap(p.tagsHashes)-len(p.tagsHashes) {
 		return
 	}
-	pointCount := len(p.points) + additional
-	points := make([]Point, len(p.points), pointCount)
+	capacity := max(len(p.points)+additional, 2*cap(p.points))
+	points := make([]Point, len(p.points), capacity)
+	hashes := make([]string, len(p.tagsHashes), capacity)
 	copy(points, p.points)
-	p.points = points
-	tagsHashes := make([]string, len(p.tagsHashes), pointCount)
-	copy(tagsHashes, p.tagsHashes)
-	p.tagsHashes = tagsHashes
+	copy(hashes, p.tagsHashes)
+	p.points, p.tagsHashes = points, hashes
 }
 
 func (s *Store) queryRawPoints(ctx context.Context, query Query) ([]Point, error) {
@@ -476,7 +475,7 @@ func (s *Store) rawEntityIDs(ctx context.Context, query Query) ([]string, error)
 	for entityID := range seen {
 		result = append(result, entityID)
 	}
-	sort.Strings(result)
+	slices.Sort(result)
 	return result, nil
 }
 
@@ -563,8 +562,12 @@ func pruneRawSeries(series *rawSeries, beforeMilli int64) int64 {
 	compressedDeleted := pruneCompressedRawSamples(&series.compressed, beforeMilli)
 	directIndex := sort.Search(len(series.samples), func(i int) bool { return series.samples[i].timestamp >= beforeMilli })
 	if directIndex > 0 {
-		copy(series.samples, series.samples[directIndex:])
-		series.samples = series.samples[:len(series.samples)-directIndex]
+		tail := series.samples[directIndex:]
+		if cap(series.samples) >= 256 && len(tail) <= cap(series.samples)/4 {
+			series.samples = append([]rawSample(nil), tail...)
+		} else {
+			series.samples = series.samples[:copy(series.samples, tail)]
+		}
 	}
 	if (compressedDeleted > 0 || directIndex > 0) && !series.empty() {
 		compactRawLabels(series)
@@ -582,17 +585,22 @@ func pruneCompressedRawSamples(samples *compressedRawSamples, beforeMilli int64)
 		return deleted
 	}
 	decoder := newRawSampleDecoder(*samples)
-	kept := newCompressedRawSamples(len(samples.data))
-	deleted := 0
 	for sample, more := decoder.next(); more; sample, more = decoder.next() {
 		if sample.timestamp < beforeMilli {
-			deleted++
 			continue
 		}
+		// Only the first retained timestamp changes from a delta to an absolute value.
+		tail := decoder.data[decoder.offset:]
+		deleted := decoder.index - 1
+		kept := newCompressedRawSamples(len(tail) + binary.MaxVarintLen64 + 8 + binary.MaxVarintLen32)
 		kept.appendSample(sample)
+		kept.data = append(kept.data, tail...)
+		kept.count = samples.count - deleted
+		kept.lastStamp = samples.lastStamp
+		*samples = kept
+		return deleted
 	}
-	*samples = kept
-	return deleted
+	return 0
 }
 
 func (s *Store) compressRawBeforeLocked(metricName string, beforeMilli int64) {
@@ -620,6 +628,10 @@ func compressRawSeries(series *rawSeries, beforeMilli int64) {
 }
 
 func (s *rawSeries) replaceCompressed(sample rawSample) (rawSample, bool) {
+	if s.compressed.count == 0 || sample.timestamp > s.compressed.lastStamp {
+		s.compressed.appendSample(sample)
+		return rawSample{}, false
+	}
 	var old rawSample
 	replaced := false
 	inserted := false
@@ -710,7 +722,13 @@ func compactRawLabels(series *rawSeries) {
 	if len(series.labelHashes) <= 1 {
 		return
 	}
-	used := make([]bool, len(series.labelHashes))
+	var local [64]bool
+	var used []bool
+	if len(series.labelHashes) <= len(local) {
+		used = local[:len(series.labelHashes)]
+	} else {
+		used = make([]bool, len(series.labelHashes))
+	}
 	decoder := newRawSampleDecoder(series.compressed)
 	for sample, more := decoder.next(); more; sample, more = decoder.next() {
 		used[sample.labelID] = true

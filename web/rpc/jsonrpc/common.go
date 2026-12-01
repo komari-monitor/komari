@@ -1,10 +1,13 @@
 package jsonrpc
 
+// Function index: L44 getPingStatsForNode L171 init L222 getNodes L277 gpuUsageFromReport L284 getPublicInfo
+// L292 getNodesLatestStatus L439 getMe L485 getVersion L495 getNodeRecentStatus
+
 import (
 	"context"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -119,7 +122,7 @@ func getPingStatsForNode(uuid string, pingTasks []models.PingTask) map[string]pi
 		}
 		p50, p99 := 0, 0
 		if len(values) > 0 {
-			sort.Ints(values)
+			slices.Sort(values)
 			percentile := func(vals []int, pct float64) int {
 				if len(vals) == 0 {
 					return 0

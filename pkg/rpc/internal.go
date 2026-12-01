@@ -1,11 +1,13 @@
 package rpc
 
+// Function index: L16 registerInternal L28 listMethods L37 init
+
 // internal.go
 // 定义并注册保留前缀 "rpc." 的内部方法及其元数据。
 
 import (
 	"context"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -32,7 +34,7 @@ func listMethods(includeInternal bool) []string {
 		}
 		out = append(out, m)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 

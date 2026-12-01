@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -436,11 +437,11 @@ func publicGetPingMetricStats(ctx context.Context, req *rpc.JsonRpcRequest) (any
 		stats = append(stats, publicPingStatsFromAggregateGroups(entityID, groupsByEntity[entityID], taskMap, taskFilter)...)
 	}
 
-	sort.Slice(stats, func(i, j int) bool {
-		if stats[i].EntityID != stats[j].EntityID {
-			return stats[i].EntityID < stats[j].EntityID
+	slices.SortFunc(stats, func(a, b publicPingMetricTaskStats) int {
+		if c := strings.Compare(a.EntityID, b.EntityID); c != 0 {
+			return c
 		}
-		return stats[i].TaskID < stats[j].TaskID
+		return strings.Compare(a.TaskID, b.TaskID)
 	})
 
 	return publicPingMetricStatsResponse{
@@ -466,7 +467,7 @@ func splitPublicMetricSeries(base publicMetricSeries) []publicMetricSeries {
 	}
 
 	groups := make(map[string]*publicMetricSeriesGroup)
-	order := make([]string, 0)
+	var order []*publicMetricSeriesGroup
 	for _, point := range base.Points {
 		entityID := base.EntityID
 		if point.entityID != "" {
@@ -484,23 +485,20 @@ func splitPublicMetricSeries(base publicMetricSeries) []publicMetricSeries {
 				tags:     clonePublicMetricTags(tags),
 			}
 			groups[key] = group
-			order = append(order, key)
+			order = append(order, group)
 		}
 		group.points = append(group.points, point)
 	}
 
-	sort.SliceStable(order, func(i, j int) bool {
-		a := groups[order[i]]
-		b := groups[order[j]]
-		if a.entityID != b.entityID {
-			return a.entityID < b.entityID
+	slices.SortFunc(order, func(a, b *publicMetricSeriesGroup) int {
+		if c := strings.Compare(a.entityID, b.entityID); c != 0 {
+			return c
 		}
-		return a.tagsKey < b.tagsKey
+		return strings.Compare(a.tagsKey, b.tagsKey)
 	})
 
 	out := make([]publicMetricSeries, 0, len(order))
-	for _, key := range order {
-		group := groups[key]
+	for _, group := range order {
 		item := base
 		item.EntityID = group.entityID
 		item.Tags = group.tags
@@ -543,7 +541,7 @@ func publicMetricTagsKey(tags map[string]string) string {
 	for key := range tags {
 		keys = append(keys, key)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	var b strings.Builder
 	for _, key := range keys {
 		b.WriteString(key)
@@ -949,47 +947,54 @@ func weightedAggregateValue(points []metric.AggregatePoint, skipNegative bool) (
 }
 
 func positiveAggregateMin(points []metric.AggregatePoint) *float64 {
-	var out *float64
-	for _, point := range points {
-		if point.Count <= 0 || point.Value < 0 {
+	best := -1
+	for i := range points {
+		if points[i].Count <= 0 || points[i].Value < 0 {
 			continue
 		}
-		value := point.Value
-		if out == nil || value < *out {
-			out = &value
+		if best < 0 || points[i].Value < points[best].Value {
+			best = i
 		}
 	}
-	return out
+	if best < 0 {
+		return nil
+	}
+	value := points[best].Value
+	return &value
 }
 
 func positiveAggregateMax(points []metric.AggregatePoint) *float64 {
-	var out *float64
-	for _, point := range points {
-		if point.Count <= 0 || point.Value < 0 {
+	best := -1
+	for i := range points {
+		if points[i].Count <= 0 || points[i].Value < 0 {
 			continue
 		}
-		value := point.Value
-		if out == nil || value > *out {
-			out = &value
+		if best < 0 || points[i].Value > points[best].Value {
+			best = i
 		}
 	}
-	return out
+	if best < 0 {
+		return nil
+	}
+	value := points[best].Value
+	return &value
 }
 
 func latestPositiveAggregate(points []metric.AggregatePoint) *float64 {
-	var out *float64
-	var latest time.Time
-	for _, point := range points {
-		if point.Count <= 0 || point.Value < 0 {
+	best := -1
+	for i := range points {
+		if points[i].Count <= 0 || points[i].Value < 0 {
 			continue
 		}
-		if out == nil || point.Bucket.After(latest) {
-			value := point.Value
-			out = &value
-			latest = point.Bucket
+		if best < 0 || points[i].Bucket.After(points[best].Bucket) {
+			best = i
 		}
 	}
-	return out
+	if best < 0 {
+		return nil
+	}
+	value := points[best].Value
+	return &value
 }
 
 func firstNonEmpty(values ...string) string {
@@ -1002,13 +1007,14 @@ func firstNonEmpty(values ...string) string {
 }
 
 func normalizeMetricAggregation(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
+	raw = strings.ToLower(strings.TrimSpace(raw))
+	switch raw {
 	case "average", "mean":
 		return string(metric.AggAvg)
 	case "std_dev", "stddev_pop", "std_dev_pop":
 		return string(metric.AggStdDev)
 	default:
-		return strings.ToLower(strings.TrimSpace(raw))
+		return raw
 	}
 }
 
