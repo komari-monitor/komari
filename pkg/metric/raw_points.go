@@ -1,5 +1,14 @@
 package metric
 
+// Function index: L59 newRawSampleDecoder L63 next L86 newCompressedRawSamples L90 appendSample
+// L101 firstStamp L130 prepareMetricPoints L161 writeRawPoints L171 writeRawPointsAt L246 markRawRebuild
+// L256 Len L258 Less L265 Swap L270 grow L282 queryRawPoints L310 queryRawPointsBatch L404 rawSampleLabels
+// L419 appendRawQueryPoint L428 rawPointLess L438 rawEntityIDs L491 matchRawTags L507 rawMemoryCutoff
+// L511 trimRawWindow L519 deleteRawPoints L543 deleteRawBefore L550 pruneRawBeforeLocked L564 empty
+// L570 pruneRawSeries L587 pruneCompressedRawSamples L615 compressRawBeforeLocked L626 compressRawSeries
+// L639 replaceCompressed L670 append L713 appendRawSample L720 appendVarint L726 appendUvarint
+// L732 compactRawLabels L789 latestRollupBefore
+
 import (
 	"context"
 	"database/sql"
