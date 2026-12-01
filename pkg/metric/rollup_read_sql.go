@@ -1,8 +1,11 @@
 package metric
 
+// Function index: L19 columns L41 indexName L65 renderSeriesDictionary L69 renderSeriesDictionary
+// L73 renderSeriesDictionary L84 renderExpandedSeriesDictionary L99 finishDictionary L115 bindQuestions
+// L122 renderRollupRead L131 renderRollupRead L143 renderRollupRead L151 rollupReadColumns
+
 import (
 	"encoding/json"
-	"fmt"
 	"strings"
 )
 
@@ -14,11 +17,11 @@ type seriesDictionaryPlan struct {
 }
 
 func (p seriesDictionaryPlan) columns() string {
-	columns := "s.id, s.metric_name, s.entity_id, s.tags_hash"
-	if !p.OmitTags {
-		columns += ", s.tags"
+	const base = "s.id, s.metric_name, s.entity_id, s.tags_hash"
+	if p.OmitTags {
+		return base
 	}
-	return columns
+	return base + ", s.tags"
 }
 
 type rollupReadPlan struct {
@@ -68,107 +71,107 @@ func (d mysqlDialect) renderSeriesDictionary(tables tables, indexName string, pl
 }
 
 func (d postgresDialect) renderSeriesDictionary(tables tables, _ string, plan seriesDictionaryPlan) renderedSQL {
-	args := []any{plan.MetricNames}
-	parts := []string{"s.metric_name = ANY(" + d.placeholder(1) + "::text[])"}
+	args := make([]any, 0, 2+len(plan.Tags))
+	args = append(args, plan.MetricNames)
+	where := "s.metric_name = ANY($1::text[])"
 	if len(plan.EntityIDs) > 0 {
 		args = append(args, plan.EntityIDs)
-		parts = append(parts, "s.entity_id = ANY("+d.placeholder(len(args))+"::text[])")
+		where += " AND s.entity_id = ANY($2::text[])"
 	}
-	for _, key := range sortedKeys(plan.Tags) {
-		args = append(args, plan.Tags[key])
-		parts = append(parts, d.jsonExtractEquals("s.tags", key, d.placeholder(len(args))))
-	}
-	return renderedSQL{
-		Query: fmt.Sprintf("SELECT %s FROM %s s WHERE %s ORDER BY s.id ASC", plan.columns(), tables.series, strings.Join(parts, " AND ")),
-		Args:  args,
-	}
+	return finishDictionary(d, tables, "", plan, where, args)
 }
 
 func renderExpandedSeriesDictionary(d dialect, tables tables, indexHint string, plan seriesDictionaryPlan) renderedSQL {
 	args := make([]any, 0, len(plan.MetricNames)+len(plan.EntityIDs)+len(plan.Tags))
-	metricPlaceholders := appendPlaceholders(d, &args, plan.MetricNames)
-	parts := []string{"s.metric_name IN (" + strings.Join(metricPlaceholders, ", ") + ")"}
+	where := "s.metric_name IN (" + bindQuestions(len(plan.MetricNames)) + ")"
+	for _, name := range plan.MetricNames {
+		args = append(args, name)
+	}
 	if len(plan.EntityIDs) > 0 {
-		entityPlaceholders := appendPlaceholders(d, &args, plan.EntityIDs)
-		parts = append(parts, "s.entity_id IN ("+strings.Join(entityPlaceholders, ", ")+")")
+		where += " AND s.entity_id IN (" + bindQuestions(len(plan.EntityIDs)) + ")"
+		for _, id := range plan.EntityIDs {
+			args = append(args, id)
+		}
 	}
-	for _, key := range sortedKeys(plan.Tags) {
-		args = append(args, plan.Tags[key])
-		parts = append(parts, d.jsonExtractEquals("s.tags", key, d.placeholder(len(args))))
-	}
-	return renderedSQL{
-		Query: fmt.Sprintf("SELECT %s FROM %s s%s WHERE %s ORDER BY s.id ASC", plan.columns(), tables.series, indexHint, strings.Join(parts, " AND ")),
-		Args:  args,
-	}
+	return finishDictionary(d, tables, indexHint, plan, where, args)
 }
 
-func appendPlaceholders[T ~string](d dialect, args *[]any, values []T) []string {
-	placeholders := make([]string, 0, len(values))
-	for _, value := range values {
-		*args = append(*args, string(value))
-		placeholders = append(placeholders, d.placeholder(len(*args)))
+func finishDictionary(d dialect, tables tables, hint string, plan seriesDictionaryPlan, where string, args []any) renderedSQL {
+	var query strings.Builder
+	prefix := "SELECT " + plan.columns() + " FROM " + tables.series + " s" + hint + " WHERE "
+	const order = " ORDER BY s.id ASC"
+	query.Grow(len(prefix) + len(where) + len(order) + 48*len(plan.Tags))
+	query.WriteString(prefix)
+	query.WriteString(where)
+	for _, key := range sortedKeys(plan.Tags) {
+		args = append(args, plan.Tags[key])
+		query.WriteString(" AND ")
+		query.WriteString(d.jsonExtractEquals("s.tags", key, d.placeholder(len(args))))
 	}
-	return placeholders
+	query.WriteString(order)
+	return renderedSQL{Query: query.String(), Args: args}
 }
+
+func bindQuestions(n int) string {
+	return strings.TrimSuffix(strings.Repeat("?, ", n), ", ")
+}
+
+const rollupTimeFilter = " WHERE r.resolution_id = ? AND r.bucket_milli >= ? AND r.bucket_milli <= ? AND r.series_id IN "
+const rollupRowOrder = " ORDER BY r.bucket_milli ASC, r.series_id ASC, r.label_id ASC"
 
 func (d sqliteDialect) renderRollupRead(tables tables, indexName string, plan rollupReadPlan) renderedSQL {
 	seriesJSON, _ := json.Marshal(plan.SeriesIDs)
 	args := []any{plan.ResolutionID, plan.StartMilli, plan.EndMilli, string(seriesJSON)}
 	return renderedSQL{
-		Query: fmt.Sprintf("SELECT %s FROM %s r INDEXED BY %s WHERE r.resolution_id = %s AND r.bucket_milli >= %s AND r.bucket_milli <= %s AND r.series_id IN (SELECT CAST(value AS INTEGER) FROM json_each(%s)) ORDER BY r.bucket_milli ASC, r.series_id ASC, r.label_id ASC",
-			rollupReadColumns(plan.Fields), tables.rollups, indexName,
-			d.placeholder(1), d.placeholder(2), d.placeholder(3), d.placeholder(4)),
-		Args: args,
+		Query: "SELECT " + rollupReadColumns(plan.Fields) + " FROM " + tables.rollups + " r INDEXED BY " + indexName + rollupTimeFilter + "(SELECT CAST(value AS INTEGER) FROM json_each(?))" + rollupRowOrder,
+		Args:  args,
 	}
 }
 
 func (d mysqlDialect) renderRollupRead(tables tables, indexName string, plan rollupReadPlan) renderedSQL {
-	args := []any{plan.ResolutionID, plan.StartMilli, plan.EndMilli}
-	seriesPlaceholders := make([]string, 0, len(plan.SeriesIDs))
+	args := make([]any, 0, 3+len(plan.SeriesIDs))
+	args = append(args, plan.ResolutionID, plan.StartMilli, plan.EndMilli)
 	for _, seriesID := range plan.SeriesIDs {
 		args = append(args, seriesID)
-		seriesPlaceholders = append(seriesPlaceholders, d.placeholder(len(args)))
 	}
 	return renderedSQL{
-		Query: fmt.Sprintf("SELECT %s FROM %s r FORCE INDEX (%s) WHERE r.resolution_id = %s AND r.bucket_milli >= %s AND r.bucket_milli <= %s AND r.series_id IN (%s) ORDER BY r.bucket_milli ASC, r.series_id ASC, r.label_id ASC",
-			rollupReadColumns(plan.Fields), tables.rollups, indexName,
-			d.placeholder(1), d.placeholder(2), d.placeholder(3), strings.Join(seriesPlaceholders, ", ")),
-		Args: args,
+		Query: "SELECT " + rollupReadColumns(plan.Fields) + " FROM " + tables.rollups + " r FORCE INDEX (" + indexName + ")" + rollupTimeFilter + "(" + bindQuestions(len(plan.SeriesIDs)) + ")" + rollupRowOrder,
+		Args:  args,
 	}
 }
 
 func (d postgresDialect) renderRollupRead(tables tables, _ string, plan rollupReadPlan) renderedSQL {
 	args := []any{plan.ResolutionID, plan.StartMilli, plan.EndMilli, plan.SeriesIDs}
 	return renderedSQL{
-		Query: fmt.Sprintf("SELECT %s FROM %s r WHERE r.resolution_id = %s AND r.bucket_milli >= %s AND r.bucket_milli <= %s AND r.series_id = ANY(%s::bigint[]) ORDER BY r.bucket_milli ASC, r.series_id ASC, r.label_id ASC",
-			rollupReadColumns(plan.Fields), tables.rollups,
-			d.placeholder(1), d.placeholder(2), d.placeholder(3), d.placeholder(4)),
-		Args: args,
+		Query: "SELECT " + rollupReadColumns(plan.Fields) + " FROM " + tables.rollups + " r WHERE r.resolution_id = $1 AND r.bucket_milli >= $2 AND r.bucket_milli <= $3 AND r.series_id = ANY($4::bigint[])" + rollupRowOrder,
+		Args:  args,
 	}
 }
 
 func rollupReadColumns(fields rollupReadFields) string {
-	columns := []string{"r.series_id", "r.bucket_milli", "r.count"}
+	var b strings.Builder
+	b.Grow(192)
+	b.WriteString("r.series_id, r.bucket_milli, r.count")
 	if fields&rollupReadSum != 0 {
-		columns = append(columns, "r.sum")
+		b.WriteString(", r.sum")
 	}
 	if fields&rollupReadSumSq != 0 {
-		columns = append(columns, "r.sum_sq")
+		b.WriteString(", r.sum_sq")
 	}
 	if fields&rollupReadMin != 0 {
-		columns = append(columns, "r.min_val")
+		b.WriteString(", r.min_val")
 	}
 	if fields&rollupReadMax != 0 {
-		columns = append(columns, "r.max_val")
+		b.WriteString(", r.max_val")
 	}
 	if fields&rollupReadFirst != 0 {
-		columns = append(columns, "r.first_val", "r.first_ts_milli")
+		b.WriteString(", r.first_val, r.first_ts_milli")
 	}
 	if fields&rollupReadLast != 0 {
-		columns = append(columns, "r.last_val", "r.last_ts_milli")
+		b.WriteString(", r.last_val, r.last_ts_milli")
 	}
 	if fields&rollupReadDigest != 0 {
-		columns = append(columns, "r.digest")
+		b.WriteString(", r.digest")
 	}
-	return strings.Join(columns, ", ")
+	return b.String()
 }
