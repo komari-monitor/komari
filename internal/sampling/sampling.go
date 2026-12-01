@@ -2,9 +2,12 @@
 // history responses. It is independent of transport and storage.
 package sampling
 
+// Function index: L25 AllocateTargets / L117 sortRemainders / L126 SampleEvenly.
+
 import (
+	"cmp"
 	"math"
-	"sort"
+	"slices"
 )
 
 // Group is one named set of candidate points.
@@ -112,12 +115,11 @@ func AllocateTargets[K comparable](groups []Group[K], maxTotal int) map[K]int {
 }
 
 func sortRemainders(r []remainder, asc bool) {
-	sort.Slice(r, func(i, j int) bool {
-		if asc {
-			return r[i].frac < r[j].frac
-		}
-		return r[i].frac > r[j].frac
-	})
+	if asc {
+		slices.SortStableFunc(r, func(a, b remainder) int { return cmp.Compare(a.frac, b.frac) })
+		return
+	}
+	slices.SortStableFunc(r, func(a, b remainder) int { return cmp.Compare(b.frac, a.frac) })
 }
 
 // SampleEvenly selects k points including both endpoints.
