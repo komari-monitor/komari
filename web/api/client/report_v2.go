@@ -49,17 +49,30 @@ func readMaybeCompressedBody(r *http.Request) ([]byte, error) {
 	return io.ReadAll(r.Body)
 }
 
-func bindV2Params[T any](raw any, target *T) error {
-	b, err := json.Marshal(raw)
-	if err != nil {
-		return err
+// readDeclaredBody reads a body with a trusted declared length into a single
+// buffer: EOF is asked for with a full buffer before it ever grows, a longer
+// body still grows and a shorter one succeeds on EOF.
+func readDeclaredBody(r *http.Request, n int64) ([]byte, error) {
+	buf := make([]byte, 0, n)
+	for {
+		read, err := r.Body.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+read]
+		if err == io.EOF {
+			return buf, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if read == 0 && len(buf) == cap(buf) {
+			buf = append(buf, 0)[:len(buf)]
+		}
 	}
 }
 
 // handleV2RPC dispatches one v2 JSON-RPC request. markPresence mirrors the
 // transport: HTTP POST bodies refresh the POST presence session, while frames
 // arriving over WebSocket must leave presence to the connection lifecycle.
-func handleV2RPC(uuid string, req v2.Request, allowWait, markPresence bool) v2.Response {
+func handleV2RPC(uuid string, req rpcEnvelope, allowWait, markPresence bool) v2.Response {
 	if req.JSONRPC != v2.Version {
 		return v2.Error(req.ID, -32600, "invalid jsonrpc version", nil)
 	}
@@ -153,7 +166,7 @@ func UploadV2RPC(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, v2.Error(nil, -32700, "invalid compressed body", err.Error()))
 		return
 	}
-	var req v2.Request
+	var req rpcEnvelope
 	if err := json.Unmarshal(bytesBody, &req); err != nil {
 		c.JSON(http.StatusBadRequest, v2.Error(nil, -32700, "parse error", err.Error()))
 		return
@@ -215,7 +228,7 @@ func WebSocketV2RPC(c *gin.Context) {
 			return
 		}
 		message = bytes.TrimSpace(message)
-		var req v2.Request
+		var req rpcEnvelope
 		if err := json.Unmarshal(message, &req); err != nil {
 			conn.WriteJSON(v2.Error(nil, -32700, "parse error", err.Error()))
 			continue

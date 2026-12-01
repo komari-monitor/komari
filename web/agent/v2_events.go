@@ -148,18 +148,36 @@ func coalesceV2EventLocked(q *v2EventQueue, event v2.Event) {
 	q.events = filtered
 }
 
-func v2EventCoalesceKey(event v2.Event) string {
-	if event.Method == v2.MethodAgentTerminal {
-		var params v2.TerminalRequestParams
-		if err := bindV2EventParams(event.Params, &params); err == nil && params.RequestID != "" {
-			return event.Method + ":" + params.RequestID
+func v2EventCoalesce(event v2.Event) (v2Coalesce, bool) {
+	switch event.Method {
+	case v2.MethodAgentTerminal:
+		if params, ok := v2EventBind[v2.TerminalRequestParams](event.Params); ok && params.RequestID != "" {
+			return v2Coalesce{method: event.Method, request: params.RequestID}, true
+		}
+	case v2.MethodAgentPing:
+		if params, ok := v2EventBind[v2.PingParams](event.Params); ok && params.TaskID != 0 {
+			return v2Coalesce{method: event.Method, task: uint64(params.TaskID)}, true
 		}
 	}
-	var params v2.PingParams
-	if err := bindV2EventParams(event.Params, &params); err != nil || params.TaskID == 0 {
-		return ""
+	return v2Coalesce{}, false
+}
+
+// v2EventBind reads typed params directly; any other shape round-trips through JSON.
+// The fallback variable is declared after the type switch so typed params never
+// allocate.
+func v2EventBind[T any](raw any) (T, bool) {
+	switch p := raw.(type) {
+	case T:
+		return p, true
+	case *T:
+		if p != nil {
+			return *p, true
+		}
+		var zero T
+		return zero, false
 	}
-	return fmt.Sprintf("%s:%d", event.Method, params.TaskID)
+	var params T
+	return params, bindV2EventParams(raw, &params) == nil
 }
 
 func bindV2EventParams(raw any, target any) error {
