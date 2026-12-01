@@ -703,6 +703,8 @@ func (c *compressedRawSamples) append(samples []rawSample) {
 		*c = merged
 		return
 	}
+	// Each sample needs eight value bytes and at least one byte per varint.
+	c.data = slices.Grow(c.data, 10*len(samples))
 	for _, sample := range samples {
 		c.appendSample(sample)
 	}
