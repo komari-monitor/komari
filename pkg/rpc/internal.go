@@ -26,13 +26,9 @@ func registerInternal(method string, h Handler) {
 
 // listMethods 返回方法列表；includeInternal=false 时剔除 rpc.*
 func listMethods(includeInternal bool) []string {
-	all := ListMethods()
-	out := make([]string, 0, len(all))
-	for _, m := range all {
-		if !includeInternal && strings.HasPrefix(m, "rpc.") {
-			continue
-		}
-		out = append(out, m)
+	out := ListMethods()
+	if !includeInternal {
+		out = slices.DeleteFunc(out, func(name string) bool { return strings.HasPrefix(name, "rpc.") })
 	}
 	slices.Sort(out)
 	return out
