@@ -1,9 +1,13 @@
 package tasks
 
+// Function index: L20 AddPingTask / L45 DeletePingTask / L62 EditPingTask / L92 normalizePingClients
+//   L99 GetAllPingTasks / L109 GetPingTasksByClient / L118 UpdatePingTaskOrder / L159 SavePingRecord
+//   L163 DeletePingRecords / L167 DeleteAllPingRecords / L171 ReloadPingSchedule
+//   L180 AddDefaultOnClientUUID
+
 import (
 	"context"
 	"slices"
-	"sort"
 
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
@@ -56,25 +60,32 @@ func DeletePingTask(id []uint) error {
 
 // EditPingTask 批量更新延迟监测任务配置。
 func EditPingTask(tasks []*models.PingTask) error {
-	db := dbcore.GetDBInstance()
-	for _, task := range tasks {
-		task.Clients = normalizePingClients(task.Clients)
-		// 使用 map 显式更新，避免 GORM struct Updates 跳过 false/0/空切片等零值。
-		updates := map[string]interface{}{
-			"name":        task.Name,
-			"clients":     task.Clients,
-			"all_clients": task.DefaultOn,
-			"type":        task.Type,
-			"target":      task.Target,
-			"interval":    task.Interval,
+	err := dbcore.GetDBInstance().Transaction(func(db *gorm.DB) error {
+		for _, task := range tasks {
+			task.Clients = normalizePingClients(task.Clients)
+			// 使用 map 显式更新，避免 GORM struct Updates 跳过 false/0/空切片等零值。
+			updates := map[string]interface{}{
+				"name":        task.Name,
+				"clients":     task.Clients,
+				"all_clients": task.DefaultOn,
+				"type":        task.Type,
+				"target":      task.Target,
+				"interval":    task.Interval,
+			}
+			result := db.Model(&models.PingTask{}).Where("id = ?", task.Id).Updates(updates)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				return gorm.ErrRecordNotFound
+			}
 		}
-		result := db.Model(&models.PingTask{}).Where("id = ?", task.Id).Updates(updates)
-		if result.RowsAffected == 0 {
-			return gorm.ErrRecordNotFound
-		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	ReloadPingSchedule()
-	return nil
+	return ReloadPingSchedule()
 }
 
 // normalizePingClients 保持 clients 字段序列化为 JSON 数组，避免空值变成 null。
@@ -118,7 +129,7 @@ func UpdatePingTaskOrder(order map[uint]int) error {
 		for id := range order {
 			ids = append(ids, id)
 		}
-		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		slices.Sort(ids)
 
 		var existing int64
 		if err := tx.Model(&models.PingTask{}).Where("id IN ?", ids).Count(&existing).Error; err != nil {
