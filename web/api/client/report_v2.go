@@ -1,5 +1,15 @@
 package client
 
+// report_v2.go — agent v2 JSON-RPC transport.
+//   readMaybeCompressedBody  L36  body reader (plain or gzip)
+//   readDeclaredBody         L55  declared-length body in one buffer
+//   handleV2RPC              L75  request dispatch (envelope + params binding in rpc_wire.go)
+//   UploadV2RPC              L163 POST /v2/rpc
+//   WebSocketV2RPC           L187 GET /v2/rpc upgrade loop
+//   pushQueuedV2Events       L246 queued event flush
+//   clientUUIDFromContext    L265 caller identity
+//   notifierOnline/Offline   L279 presence notifications
+
 import (
 	"bytes"
 	"compress/gzip"
@@ -33,6 +43,9 @@ func readMaybeCompressedBody(r *http.Request) ([]byte, error) {
 		defer zr.Close()
 		return io.ReadAll(zr)
 	}
+	if n := r.ContentLength; n > 0 && n <= 1<<20 {
+		return readDeclaredBody(r, n)
+	}
 	return io.ReadAll(r.Body)
 }
 
@@ -41,7 +54,6 @@ func bindV2Params[T any](raw any, target *T) error {
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(b, target)
 }
 
 // handleV2RPC dispatches one v2 JSON-RPC request. markPresence mirrors the
@@ -60,9 +72,9 @@ func handleV2RPC(uuid string, req v2.Request, allowWait, markPresence bool) v2.R
 		if err := ingestReport(uuid, params.Report, markPresence); err != nil {
 			return v2.Error(req.ID, -32000, "failed to save report", err.Error())
 		}
-		return v2.Success(req.ID, gin.H{
-			"status": "success",
-			"events": agent_runtime.TakeV2Events(uuid, params.AckEventIDs, 8),
+		return v2.Success(req.ID, rpcReportAck{
+			Events: agent_runtime.TakeV2Events(uuid, params.AckEventIDs, 8),
+			Status: "success",
 		})
 	case v2.MethodAgentBasicInfo:
 		var params v2.BasicInfoParams
@@ -72,7 +84,7 @@ func handleV2RPC(uuid string, req v2.Request, allowWait, markPresence bool) v2.R
 		if err := ingestBasicInfo(uuid, params.Info, ""); err != nil {
 			return v2.Error(req.ID, -32000, "failed to save basic info", err.Error())
 		}
-		return v2.Success(req.ID, gin.H{"status": "success"})
+		return v2.Success(req.ID, rpcAck{"success"})
 	case v2.MethodAgentPingResult:
 		var params v2.PingResultParams
 		if err := bindV2Params(req.Params, &params); err != nil {
@@ -81,7 +93,7 @@ func handleV2RPC(uuid string, req v2.Request, allowWait, markPresence bool) v2.R
 		if err := ingestPingResult(uuid, params.TaskID, params.Value); err != nil {
 			return v2.Error(req.ID, -32000, "failed to save ping result", err.Error())
 		}
-		return v2.Success(req.ID, gin.H{"status": "success"})
+		return v2.Success(req.ID, rpcAck{"success"})
 	case v2.MethodAgentTaskResult:
 		var params v2.TaskResultParams
 		if err := bindV2Params(req.Params, &params); err != nil {
@@ -94,7 +106,7 @@ func handleV2RPC(uuid string, req v2.Request, allowWait, markPresence bool) v2.R
 		if err := tasks.SaveTaskResult(params.TaskID, uuid, params.Result, params.ExitCode, finishedAt); err != nil {
 			return v2.Error(req.ID, -32000, "failed to save task result", err.Error())
 		}
-		return v2.Success(req.ID, gin.H{"status": "success"})
+		return v2.Success(req.ID, rpcAck{"success"})
 	case v2.MethodAgentPull:
 		var params v2.PullParams
 		if err := bindV2Params(req.Params, &params); err != nil {
@@ -108,8 +120,8 @@ func handleV2RPC(uuid string, req v2.Request, allowWait, markPresence bool) v2.R
 		if allowWait {
 			timeout = 25 * time.Second
 		}
-		return v2.Success(req.ID, gin.H{
-			"events": agent_runtime.WaitV2Events(uuid, params.AckEventIDs, timeout),
+		return v2.Success(req.ID, rpcEvents{
+			Events: agent_runtime.WaitV2Events(uuid, params.AckEventIDs, timeout),
 		})
 	case v2.MethodAgentFileResult:
 		var params v2.FileResult
@@ -120,7 +132,7 @@ func handleV2RPC(uuid string, req v2.Request, allowWait, markPresence bool) v2.R
 		if !filemanager.Resolve(params) {
 			return v2.Error(req.ID, -32004, "unknown or expired file operation", nil)
 		}
-		return v2.Success(req.ID, gin.H{"status": "success"})
+		return v2.Success(req.ID, rpcAck{"success"})
 	case v2.MethodAgentStartupConfigResult:
 		var params v2.StartupConfigResult
 		if err := bindV2Params(req.Params, &params); err != nil {
@@ -129,7 +141,7 @@ func handleV2RPC(uuid string, req v2.Request, allowWait, markPresence bool) v2.R
 		if !agent_runtime.ResolveStartupConfig(uuid, params) {
 			return v2.Error(req.ID, -32004, "unknown or expired startup configuration request", nil)
 		}
-		return v2.Success(req.ID, gin.H{"status": "success"})
+		return v2.Success(req.ID, rpcAck{"success"})
 	default:
 		return v2.Error(req.ID, -32601, "method not found", req.Method)
 	}
@@ -176,7 +188,7 @@ func WebSocketV2RPC(c *gin.Context) {
 		conn.WriteJSON(v2.Error(nil, -32001, "invalid token", nil))
 		return
 	}
-	if oldConn, exists := agent_runtime.GetConnectedClients()[uuid]; exists {
+	if oldConn := agent_runtime.GetConnectedClient(uuid); oldConn != nil {
 		go oldConn.Close()
 	}
 	agent_runtime.SetConnectedClients(uuid, conn)
