@@ -1,5 +1,12 @@
 package agent
 
+// Server-side queue of v2 events for agents that are temporarily unreachable.
+//   - DispatchV2Event / DispatchPing: live websocket delivery with queue fallback.
+//   - IsAgentOnline / EnqueueV2Event / newV2EventID: queueing.
+//   - coalesceV2EventLocked / v2EventCoalesce / v2EventBind: drop superseded events.
+//   - ackV2EventsLocked / pruneExpiredV2EventsLocked: queue maintenance.
+//   - TakeV2Events / AckV2Events / WaitV2Events: delivery and acknowledgement.
+
 import (
 	"crypto/rand"
 	"encoding/hex"
@@ -24,6 +31,9 @@ const (
 type v2EventQueue struct {
 	events []v2.Event
 	signal chan struct{}
+	// waiters counts goroutines parked on signal; it is only replaced while
+	// someone is listening.
+	waiters int
 }
 
 var (
@@ -41,7 +51,7 @@ func getV2EventQueueLocked(uuid string) *v2EventQueue {
 }
 
 func DispatchV2Event(uuid, method string, params any) bool {
-	if conn := GetConnectedClients()[uuid]; conn != nil {
+	if conn := GetConnectedClient(uuid); conn != nil {
 		payload := v2.Request{JSONRPC: v2.Version, Method: method, Params: params}
 		if conn.WriteJSON(payload) == nil {
 			return true
@@ -55,7 +65,7 @@ func DispatchV2Event(uuid, method string, params any) bool {
 }
 
 func DispatchPing(uuid string, params v2.PingParams) bool {
-	if conn := GetConnectedClients()[uuid]; conn != nil {
+	if conn := GetConnectedClient(uuid); conn != nil {
 		payload := v2.Request{JSONRPC: v2.Version, Method: v2.MethodAgentPing, Params: params}
 		if conn.WriteJSON(payload) == nil {
 			return true
@@ -69,10 +79,9 @@ func DispatchPing(uuid string, params v2.PingParams) bool {
 }
 
 func IsAgentOnline(uuid string) bool {
-	if GetConnectedClients()[uuid] != nil {
-		return true
-	}
-	return IsV2Client(uuid)
+	mu.RLock()
+	defer mu.RUnlock()
+	return connectedClients[uuid] != nil || presenceOnly[uuid].expire.After(time.Now())
 }
 
 func EnqueueV2Event(uuid, method string, params any) v2.Event {
@@ -101,8 +110,10 @@ func EnqueueV2Event(uuid, method string, params any) v2.Event {
 	if len(q.events) > v2EventQueueLimit {
 		q.events = q.events[len(q.events)-v2EventQueueLimit:]
 	}
-	close(q.signal)
-	q.signal = make(chan struct{})
+	if q.waiters > 0 {
+		close(q.signal)
+		q.signal = make(chan struct{})
+	}
 	v2EventMu.Unlock()
 
 	return event
@@ -116,14 +127,21 @@ func newV2EventID() string {
 	return fmt.Sprintf("%d", time.Now().UnixNano())
 }
 
+// v2Coalesce identifies queued events that replace each other.
+type v2Coalesce struct {
+	method  string
+	request string
+	task    uint64
+}
+
 func coalesceV2EventLocked(q *v2EventQueue, event v2.Event) {
-	key := v2EventCoalesceKey(event)
-	if key == "" {
+	key, ok := v2EventCoalesce(event)
+	if !ok {
 		return
 	}
 	filtered := q.events[:0]
 	for _, existing := range q.events {
-		if v2EventCoalesceKey(existing) != key {
+		if other, match := v2EventCoalesce(existing); !match || other != key {
 			filtered = append(filtered, existing)
 		}
 	}
@@ -136,10 +154,6 @@ func v2EventCoalesceKey(event v2.Event) string {
 		if err := bindV2EventParams(event.Params, &params); err == nil && params.RequestID != "" {
 			return event.Method + ":" + params.RequestID
 		}
-		return ""
-	}
-	if event.Method != v2.MethodAgentPing {
-		return ""
 	}
 	var params v2.PingParams
 	if err := bindV2EventParams(event.Params, &params); err != nil || params.TaskID == 0 {
@@ -235,7 +249,13 @@ func WaitV2Events(uuid string, ackIDs []string, timeout time.Duration) []v2.Even
 		return events
 	}
 	signal := q.signal
+	q.waiters++
 	v2EventMu.Unlock()
+	defer func() {
+		v2EventMu.Lock()
+		q.waiters--
+		v2EventMu.Unlock()
+	}()
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
