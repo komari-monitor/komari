@@ -24,9 +24,20 @@ import (
 // p75、p90、p99.99 等，并且每条路径（内存、SQL 下推、基于 t-digest 的 rollup）
 // 都能理解它。
 func Pxx(p float64) Aggregation {
+	switch p {
+	case 50:
+		return AggP50
+	case 90:
+		return "p90"
+	case 95:
+		return AggP95
+	case 99:
+		return AggP99
+	}
 	// Trim trailing zeros so Pxx(95) == AggP95 ("p95"), not "p95.000000".
-	s := strconv.FormatFloat(p, 'f', -1, 64)
-	return Aggregation("p" + s)
+	var buf [32]byte
+	buf[0] = 'p'
+	return Aggregation(strconv.AppendFloat(buf[:1], p, 'f', -1, 64))
 }
 
 // parsePercentile reports whether agg names a percentile and, if so, returns
