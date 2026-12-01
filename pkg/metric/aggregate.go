@@ -316,6 +316,9 @@ func alignTime(t time.Time, interval time.Duration) time.Time {
 	// Floor division toward negative infinity so timestamps before the Unix
 	// epoch (negative nanos) align to the bucket start rather than rounding up.
 	// Go's % returns a remainder with the dividend's sign, so normalize it.
-	rem := ((nano % size) + size) % size
+	rem := nano % size
+	if rem < 0 {
+		rem += size
+	}
 	return time.Unix(0, nano-rem).UTC()
 }
