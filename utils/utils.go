@@ -17,10 +17,6 @@ func DataMasking(str string, private []string) string {
 	// 相似度阈值，可根据需要调节（0~1，越大越严格）
 	const threshold = 0.8
 
-	runes := []rune(str)
-	n := len(runes)
-	toMask := make([]bool, n)
-
 	// 预处理 private 中的词，去掉空、重复
 	uniq := make(map[string]struct{})
 	var words []string
@@ -35,6 +31,13 @@ func DataMasking(str string, private []string) string {
 		uniq[w] = struct{}{}
 		words = append(words, w)
 	}
+	if len(words) == 0 {
+		return normalizedMaskInput(str)
+	}
+	runes := []rune(str)
+	n := len(runes)
+	var toMask []bool
+	var row []int
 	// 逐词进行滑动窗口匹配 + 模糊匹配（Levenshtein 相似度）
 	for _, w := range words {
 		wRunes := []rune(w)
@@ -48,7 +51,7 @@ func DataMasking(str string, private []string) string {
 
 		// 滑动窗口大小采用敏感词长度
 		for i := 0; i <= n-wl; i++ {
-			if allMasked(toMask[i : i+wl]) { // 已全被标记则跳过
+			if toMask != nil && allMasked(toMask[i:i+wl]) { // 已全被标记则跳过
 				continue
 			}
 			window := runes[i : i+wl]
@@ -69,7 +72,18 @@ func DataMasking(str string, private []string) string {
 	}
 
 	// 构造输出：连续的掩码段只输出一次；如果原始被遮蔽长度>5，展示首尾字符
+	if toMask == nil {
+		return normalizedMaskInput(str)
+	}
 	var b strings.Builder
+	plainBytes := 0
+	for i, masked := range toMask {
+		if !masked {
+			plainBytes += utf8.RuneLen(runes[i])
+		}
+	}
+	// Size from visible text so a fully masked message does not retain its original length.
+	b.Grow(plainBytes + len(mask) + 2*utf8.UTFMax)
 	i := 0
 	for i < n {
 		if toMask[i] {
