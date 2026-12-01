@@ -65,7 +65,7 @@ func AggregatePoints(points []Point, query AggregateQuery) ([]AggregatePoint, er
 			groups[key] = append(group, point)
 		}
 		if _, ok := seriesTags[series]; !ok {
-			seriesTags[series] = cloneStringMap(point.Tags)
+			seriesTags[series] = point.Tags
 		}
 	}
 
