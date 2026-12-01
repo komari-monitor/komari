@@ -1,12 +1,19 @@
 package auditlog
 
+// Function index: L52 FormatClient L67 FormatClientUUID L75 formatClientUUIDWithDB L89 FormatClientUUIDs
+//   L93 formatClientUUIDsWithDB L124 FormatClients L128 formatClientsWithDB L159 lookupClientNames
+//   L177 JoinLabels L189 FormatUser L204 FormatUserUUID L212 formatUserUUIDWithDB L225 FormatBytes
+//   L244 Truncate L258 MaskToken L272 IsSensitiveKey L307 RedactDSN L319 RedactURL L352 FormatValue
+//   L402 isEmptyValue L422 ValuesEqual L444 isNilInterface L457 toFloat64 L491 toTime L510 FormatMap
+//   L536 FormatDiff L578 JoinLines
+
 import (
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"reflect"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -515,7 +522,7 @@ func FormatMap(fields map[string]any, skipKeys ...string) []string {
 		}
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	lines := make([]string, 0, len(keys))
 	for _, k := range keys {
 		lines = append(lines, fmt.Sprintf("%s=%s", k, FormatValue(k, fields[k])))
@@ -541,7 +548,7 @@ func FormatDiff(before, submitted map[string]any, skipKeys ...string) (changedKe
 		}
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 
 	for _, k := range keys {
 		newVal := submitted[k]

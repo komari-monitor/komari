@@ -1,12 +1,14 @@
 // Package outboundhttp provides the HTTP client used by configurable notification senders.
 package outboundhttp
 
+// Function index: L24 NewClient L28 ipv6FirstDialContext
+
 import (
 	"context"
 	"errors"
 	"net"
 	"net/http"
-	"sort"
+	"slices"
 	"time"
 )
 
@@ -37,8 +39,15 @@ func ipv6FirstDialContext(
 		if err != nil || len(addresses) == 0 {
 			return dial(ctx, network, address)
 		}
-		sort.SliceStable(addresses, func(i, j int) bool {
-			return addresses[i].IP.To4() == nil && addresses[j].IP.To4() != nil
+		slices.SortStableFunc(addresses, func(a, b net.IPAddr) int {
+			a6, b6 := a.IP.To4() == nil, b.IP.To4() == nil
+			if a6 == b6 {
+				return 0
+			}
+			if a6 {
+				return -1
+			}
+			return 1
 		})
 
 		var errs []error

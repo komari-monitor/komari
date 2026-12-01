@@ -1,12 +1,19 @@
 package messageSender
 
+// Function index: L61 RegisterNotificationChannel L65 registerNotificationChannel
+//   L102 UnregisterNotificationChannel L118 CallNotificationChannel L138 ListNotificationChannels
+//   L152 NotificationChannelRegistered L156 GetNotificationChannelConfiguration
+//   L168 notificationChannelRegistered L174 notificationChannelConfiguration
+//   L184 resolveNotificationChannelConfiguration L213 ManagedConfiguration L261 DecodeConfiguration
+//   L269 parseConfigurationDefault
+
 import (
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -138,7 +145,7 @@ func ListNotificationChannels() []NotificationChannelInfo {
 			Configuration: found.configuration,
 		})
 	}
-	sort.Slice(result, func(i, j int) bool { return result[i].ID < result[j].ID })
+	slices.SortFunc(result, func(a, b NotificationChannelInfo) int { return strings.Compare(a.ID, b.ID) })
 	return result
 }
 

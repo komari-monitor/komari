@@ -15,6 +15,14 @@
 // error text visible through admin:listPlugins.
 package plugin
 
+// Function index: L145 Init L155 LoadAll L161 SetEnabled L168 Reload L173 CloseAll L178 List L183 GetLogs
+//   L188 Delete L195 WrapHandler L204 HTMLInjectHandler L208 stateStore L217 logStore L231 getLogs
+//   L244 instanceFor L255 load L338 dropInstance L368 removeCronJobs L380 unload L427 closeAll
+//   L443 setEnabled L489 loadAll L528 restartPlugin L547 reload L559 disableWithError L566 list L597 delete
+//   L622 Manifest L635 ResolvePublicFile L661 ResolveFile L680 hooksOf L696 registerHook
+//   L712 removeHooksLocked L724 injectsSnapshot L733 registerInject L744 removeInjectsLocked L755 validShort
+//   L772 permissionsRequireApproval L781 approvalPermissionsHash
+
 import (
 	"crypto/sha256"
 	"encoding/hex"
@@ -578,6 +586,7 @@ func (m *Manager) list() []Info {
 			LastError: st.LastError,
 		})
 	}
+	// sort.Slice is kept on purpose: with 288-byte Info values it measured faster than slices.SortFunc.
 	sort.Slice(infos, func(i, j int) bool { return infos[i].Short < infos[j].Short })
 	return infos
 }
