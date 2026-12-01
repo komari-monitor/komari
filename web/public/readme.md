@@ -10,7 +10,7 @@
 
 1. Clone the frontend repository and build the static files
 2. Pack the generated `dist` directory as `tar + zstd -19` to `web/public/defaultTheme/dist.tar.zst` in the backend repository
-3. Copy `komari-theme.json` to `web/public/defaultTheme` if you want the default theme metadata and managed configuration to be available
+3. Copy the required `komari-theme.json` to `web/public/defaultTheme`.
 4. Ensure `web/public/defaultTheme/dist.tar.zst` contains `index.html` before building the backend
 
 ### Important Note
@@ -29,7 +29,7 @@
 
 1. 克隆前端仓库并构建静态文件
 2. 将生成的 `dist` 目录使用 `tar + zstd -19` 打包为后端仓库内的 `web/public/defaultTheme/dist.tar.zst`
-3. 如需让后台显示默认主题元数据和可管理配置，将 `komari-theme.json` 复制到 `web/public/defaultTheme`
+3. 将编译所需的 `komari-theme.json` 复制到 `web/public/defaultTheme`。
 4. 构建后端前，确保 `web/public/defaultTheme/dist.tar.zst` 包含 `index.html`
 
 ### 重要提醒
@@ -48,7 +48,7 @@
 
 1. フロントエンドリポジトリをクローンして静的ファイルをビルドする
 2. 生成された `dist` ディレクトリを `tar + zstd -19` で圧縮し、バックエンドリポジトリ内の `web/public/defaultTheme/dist.tar.zst` に配置する
-3. デフォルトテーマのメタデータと管理設定を利用する場合は、`komari-theme.json` を `web/public/defaultTheme` にコピーする
+3. ビルドに必要な `komari-theme.json` を `web/public/defaultTheme` にコピーする
 4. バックエンドをビルドする前に、`web/public/defaultTheme/dist.tar.zst` に `index.html` が含まれていることを確認する
 
 ### 重要な注意事項
@@ -58,6 +58,8 @@
 ---
 
 ## Quick Setup / 快速设置 / クイックセットアップ
+
+For backend tests on a fresh checkout, run `go run ./scripts/test-theme` from the repository root, then `go test ./...` with CGO enabled. The command preserves existing assets. For a runnable dashboard or release, build and copy the real frontend below.
 
 ```bash
 # Clone frontend repository / 克隆前端仓库 / フロントエンドリポジトリをクローン

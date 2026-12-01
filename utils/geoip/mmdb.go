@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/oschwald/maxminddb-golang"
@@ -28,6 +29,7 @@ type MaxMindGeoIPService struct {
 	maxMindDBReader *maxminddb.Reader
 	dbFilePath      string
 	mu              sync.RWMutex
+	updateMu        sync.Mutex
 }
 
 func (s *MaxMindGeoIPService) Name() string {
@@ -50,6 +52,7 @@ func NewMaxMindGeoIPService() (*MaxMindGeoIPService, error) {
 			auditlog.Log("", "", fmt.Sprintf("Failed to download initial MaxMind database: url=%s, path=%s, error=%v", GeoIpUrl, dbFilePath, err), "error")
 			return nil, fmt.Errorf("failed to download initial MaxMind database: %w", err)
 		}
+		return service, nil
 	}
 
 	if err := service.initialize(); err != nil {
@@ -68,7 +71,7 @@ func (s *MaxMindGeoIPService) initialize() error {
 		s.maxMindDBReader = nil
 	}
 
-	reader, err := maxminddb.Open(s.dbFilePath)
+	reader, err := readGeoDatabase(s.dbFilePath)
 	if err != nil {
 		return fmt.Errorf("error opening MaxMind database at %s: %w", s.dbFilePath, err)
 	}
@@ -100,18 +103,10 @@ func (s *MaxMindGeoIPService) GetGeoInfo(ip net.IP) (*GeoInfo, error) {
 }
 
 func (s *MaxMindGeoIPService) UpdateDatabase() error {
-	if err := s.download(); err != nil {
-		return err
-	}
-	return s.initialize()
-}
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
 
-// download 下载最新数据库文件，持有写锁避免与查询并发
-func (s *MaxMindGeoIPService) download() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	resp, err := http.Get(GeoIpUrl)
+	resp, err := (&http.Client{Timeout: 2 * time.Minute}).Get(GeoIpUrl)
 	if err != nil {
 		return fmt.Errorf("failed to initiate MaxMind database download: %w", err)
 	}
@@ -120,15 +115,48 @@ func (s *MaxMindGeoIPService) download() error {
 		return fmt.Errorf("failed to download MaxMind database: HTTP status %s", resp.Status)
 	}
 
-	out, err := os.Create(s.dbFilePath)
+	out, err := os.CreateTemp(filepath.Dir(s.dbFilePath), ".geoip-*.mmdb")
 	if err != nil {
 		return fmt.Errorf("failed to create MaxMind database file at %s: %w", s.dbFilePath, err)
 	}
-	defer out.Close()
-	if _, err := io.Copy(out, resp.Body); err != nil {
-		return fmt.Errorf("failed to write MaxMind database file: %w", err)
+	defer os.Remove(out.Name())
+	const maxSize = 256 << 20
+	n, copyErr := io.Copy(out, io.LimitReader(resp.Body, maxSize+1))
+	closeErr := out.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if n > maxSize {
+		return fmt.Errorf("GeoIP database exceeds %d bytes", maxSize)
+	}
+	reader, err := readGeoDatabase(out.Name())
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := os.Rename(out.Name(), s.dbFilePath); err != nil {
+		reader.Close()
+		return err
+	}
+	old := s.maxMindDBReader
+	s.maxMindDBReader = reader
+	if old != nil {
+		return old.Close()
 	}
 	return nil
+}
+
+// An in-memory reader allows Windows to replace the database while serving queries.
+func readGeoDatabase(path string) (*maxminddb.Reader, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return maxminddb.FromBytes(data)
 }
 
 func (s *MaxMindGeoIPService) Close() error {

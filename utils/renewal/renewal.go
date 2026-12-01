@@ -17,7 +17,7 @@ func CheckAndAutoRenewal(client models.Client) {
 	if !client.AutoRenewal {
 		return
 	}
-	if _, ok := agent_runtime.GetConnectedClients()[client.UUID]; !ok {
+	if agent_runtime.GetConnectedClient(client.UUID) == nil {
 		return
 	}
 	if client.ExpiredAt == nil {

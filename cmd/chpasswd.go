@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"fmt"
 	"os"
 
 	"github.com/komari-monitor/komari/cmd/flags"
@@ -20,30 +21,31 @@ var ChpasswdCmd = &cobra.Command{
 	Short:   "Force change password",
 	Long:    `Force change password`,
 	Example: `komari chpasswd -p <password>`,
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		if NewPassword == "" {
-			cmd.Help()
-			return
+			return fmt.Errorf("new password is required")
 		}
-		if _, err := os.Stat(flags.DatabaseFile); os.IsNotExist(err) {
-			cmd.Println("Database file does not exist.")
-			return
+		if _, err := os.Stat(flags.DatabaseFile); err != nil {
+			return err
 		}
 		user := &models.User{}
-		dbcore.GetDBInstance().Model(&models.User{}).First(user)
+		if err := dbcore.Initialize(); err != nil {
+			return err
+		}
+		if err := dbcore.GetDBInstance().First(user).Error; err != nil {
+			return err
+		}
 		cmd.Println("Changing password for user:", user.Username)
 		if err := accounts.ForceResetPassword(user.Username, NewPassword); err != nil {
-			cmd.Println("Error:", err)
-			return
+			return err
 		}
-		cmd.Println("Password changed successfully, new password:", NewPassword)
 
 		if err := accounts.DeleteAllSessions(); err != nil {
-			cmd.Println("Unable to force logout of other devices:", err)
-			return
+			return fmt.Errorf("password changed but session revocation failed: %w", err)
 		}
 
-		cmd.Println("Please restart the server to apply the changes.")
+		cmd.Println("Password changed. Please restart the server to apply the changes.")
+		return nil
 	},
 }
 

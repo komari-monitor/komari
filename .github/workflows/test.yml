@@ -39,11 +39,20 @@ jobs:
           echo "gofmt reports $count file(s) needing formatting."
           gofmt -l . | grep -v '^web/node_modules' | head -20 || true
 
-      - name: Vet
+      - name: Prepare backend test theme
+        run: go run ./scripts/test-theme
+
+      - name: Test installer rollback
+        run: bash .github/tests/upgrade.sh
+
+      - name: Vet Go packages
         run: go vet ./...
 
       - name: Test
         run: go test ./... -count=1 -timeout 10m
+
+      - name: Audit regressions
+        run: go test -tags komari_audit ./agent/repro -count=1
 
       - name: Test (repeat for isolation)
         run: go test ./... -count=2 -shuffle=on -timeout 15m

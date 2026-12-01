@@ -71,7 +71,7 @@ func (a *App) registerReloadHandlers(cors *security.CorsController) {
 		}
 	})
 	a.reload.Register("geoip-provider", func(event config.ConfigEvent) {
-		if event.IsChanged(config.GeoIpProviderKey) {
+		if event.IsChanged(config.GeoIpProviderKey) || event.IsChanged(config.GeoIpEnabledKey) {
 			go geoip.InitGeoIp()
 		}
 	})

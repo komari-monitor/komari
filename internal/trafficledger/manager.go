@@ -118,6 +118,10 @@ func (m *Manager) DefaultTimezone() string {
 // SetDefaultTimezone updates the fallback timezone used by nodes without an
 // explicit timezone override, refreshing their cycle boundaries in place.
 func (m *Manager) SetDefaultTimezone(timezone string) error {
+	return m.setDefaultTimezoneAt(timezone, time.Now().UTC())
+}
+
+func (m *Manager) setDefaultTimezoneAt(timezone string, now time.Time) error {
 	timezone = strings.TrimSpace(timezone)
 	if timezone != "" {
 		if _, err := loadLocationCached(timezone); err != nil {
@@ -127,12 +131,15 @@ func (m *Manager) SetDefaultTimezone(timezone string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.defaultTimezone = timezone
-	now := time.Now().UTC()
 	for _, entry := range m.entries {
 		if entry.row.Timezone == "" && isAutomaticMode(entry.row.Mode) {
-			if err := m.refreshAutomaticCycleLocked(entry, now); err != nil {
+			start, end, err := cycleBoundsWithDefault(configFromModel(entry.row), timezone, now)
+			if err != nil {
 				return err
 			}
+			entry.row.CycleStartAt, entry.row.CycleEndAt = start, end
+			entry.row.UpdatedAt = now
+			markDirty(entry)
 		}
 	}
 	return nil
