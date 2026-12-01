@@ -1,11 +1,24 @@
 package metric
 
+// Function index: L118 invalidateDefinitionCache L127 metricRetentions L156 Open L287 reader L297 closeDBs
+// L309 prepareSQLiteConfig L342 ensureSQLiteDir L359 sqliteFilePath L372 isMemoryDSN L385 configureSQLite
+// L389 sqliteTuneOptions L407 sqliteSynchronousMode L418 durationMillis L428 Close L473 Ping
+// L481 QueryContext L489 ExecContext L500 ensureOpen L515 CreateMetric L563 UpsertMetric L605 GetMetric
+// L626 ListMetrics L653 DeleteMetric L687 UpdateMetricRetention L734 SetMetricRetention
+// L794 DeleteMetricDataIfDisabled L843 DeleteEntity L882 DeleteSeries L894 deleteSeries L931 Write
+// L938 WriteBatch L974 filterDisabledMetricPoints L1018 Query L1031 QueryBatch L1044 CountEntities
+// L1067 EntityIDs L1140 Latest L1165 LatestBefore L1199 Aggregate L1226 pageBuckets L1240 Stats
+// L1291 valueFromPoints L1298 DeleteBefore L1345 CleanupExpired L1443 deleteRollupsForMetricsTx
+// L1461 deleteRollupGroupTx L1487 sortedKeys L1502 scanDefinition L1524 sortedPoints L1539 isTimeSorted
+// L1556 isUniqueViolation
+
 import (
 	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -406,7 +419,7 @@ func durationMillis(d time.Duration) int {
 	if d <= 0 {
 		return 0
 	}
-	return int((d + time.Millisecond - 1) / time.Millisecond)
+	return int(min(int64(math.MaxInt), 1+(d-1).Milliseconds()))
 }
 
 // Close closes resources owned by the Store.
