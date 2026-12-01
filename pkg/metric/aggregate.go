@@ -1,5 +1,9 @@
 package metric
 
+// Function index: L29 AggregatePoints L97 sortAggregateGroupKeys L112 cloneStringMap L126 CalculateStats
+// L171 aggregateValue L230 counterRate L254 stdDevPop L274 percentile L278 sortedPointValues
+// L293 percentileSorted L313 alignTime
+
 import (
 	"cmp"
 	"fmt"
@@ -126,16 +130,16 @@ func CalculateStats(points []Point) (Stats, error) {
 		return Stats{}, ErrNoData
 	}
 	points = sortedPoints(points)
-	avg, _ := aggregateValue(points, AggAvg)
-	min, _ := aggregateValue(points, AggMin)
-	max, _ := aggregateValue(points, AggMax)
-	sum, _ := aggregateValue(points, AggSum)
-	p50, _ := aggregateValue(points, AggP50)
-	p95, _ := aggregateValue(points, AggP95)
-	p99, _ := aggregateValue(points, AggP99)
-	first, _ := aggregateValue(points, AggFirst)
-	last, _ := aggregateValue(points, AggLast)
-	rate, _ := aggregateValue(points, AggRate)
+	min, max := points[0].Value, points[0].Value
+	var sum float64
+	for i := range points {
+		v := points[i].Value
+		sum += v
+		min = math.Min(min, v)
+		max = math.Max(max, v)
+	}
+	avg := sum / float64(len(points))
+	values := sortedPointValues(points)
 
 	var variance float64
 	for i := range points {
@@ -149,12 +153,12 @@ func CalculateStats(points []Point) (Stats, error) {
 		Max:    max,
 		Avg:    avg,
 		Sum:    sum,
-		P50:    p50,
-		P95:    p95,
-		P99:    p99,
-		First:  first,
-		Last:   last,
-		Rate:   rate,
+		P50:    percentileSorted(values, 0.50),
+		P95:    percentileSorted(values, 0.95),
+		P99:    percentileSorted(values, 0.99),
+		First:  points[0].Value,
+		Last:   points[len(points)-1].Value,
+		Rate:   counterRate(points),
 		Start:  points[0].Timestamp,
 		End:    points[len(points)-1].Timestamp,
 		StdDev: math.Sqrt(variance / float64(len(points))),
@@ -268,12 +272,16 @@ func stdDevPop(points []Point) float64 {
 //
 // percentile 提取点值、排序，并计算指定小数形式的百分位。
 func percentile(points []Point, p float64) float64 {
+	return percentileSorted(sortedPointValues(points), p)
+}
+
+func sortedPointValues(points []Point) []float64 {
 	values := make([]float64, len(points))
 	for i, point := range points {
 		values[i] = point.Value
 	}
-	sort.Float64s(values)
-	return percentileSorted(values, p)
+	slices.Sort(values)
+	return values
 }
 
 // percentileSorted returns the linear-interpolation percentile of an
