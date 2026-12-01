@@ -549,6 +549,11 @@ func publicMetricTagsKey(tags map[string]string) string {
 	if len(tags) == 0 {
 		return ""
 	}
+	if len(tags) == 1 {
+		for key, value := range tags {
+			return key + "=" + value + "\x00"
+		}
+	}
 	keys := make([]string, 0, len(tags))
 	size := 0
 	for key, value := range tags {
