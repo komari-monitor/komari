@@ -1,8 +1,10 @@
 package jsonrpc
 
+// Function index: L19 init / L23 getRecords / L313 allocateTargets / L321 sampleEvenly / L333 filterRecordsByLoadType
+
 import (
 	"context"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/komari-monitor/komari/database/clients"
@@ -122,7 +124,7 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 			groupsMeta := make([]allocationGroup[string], 0, len(grouped))
 			for name := range grouped {
 				arr := grouped[name]
-				sort.Slice(arr, func(i, j int) bool { return arr[i].Time.Before(arr[j].Time) })
+				slices.SortFunc(arr, func(a, b flatRecord) int { return a.Time.Compare(b.Time) })
 				grouped[name] = arr
 				l := len(arr)
 				total += l
@@ -154,7 +156,7 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 		groupsMeta := make([]allocationGroup[string], 0, len(grouped))
 		for name := range grouped {
 			arr := grouped[name]
-			sort.Slice(arr, func(i, j int) bool { return arr[i].Time.Before(arr[j].Time) })
+			slices.SortFunc(arr, func(a, b models.Record) int { return a.Time.Compare(b.Time) })
 			grouped[name] = arr
 			l := len(arr)
 			total += l
@@ -293,9 +295,7 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 		response.Tasks = toList
 		response.Count = len(response.Records)
 		// sort by time asc
-		sort.Slice(response.Records, func(i, j int) bool {
-			return response.Records[i].Time.Before(response.Records[j].Time)
-		})
+		slices.SortFunc(response.Records, func(a, b RecordsResp) int { return a.Time.Compare(b.Time) })
 		return response, nil
 	default:
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid type, expected 'load' or 'ping'", params.Type)
