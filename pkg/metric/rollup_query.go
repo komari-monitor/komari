@@ -1,9 +1,16 @@
 package metric
 
+// Function index: L19 AggregateRollup L23 aggregateRollupAt L61 Series L92 SeriesAggregates
+// L116 seriesResolutionForPolicy L131 CompatibleSeriesInterval L155 bestRollupTier
+// L168 scanRollupRowsBetween L172 scanRollupRowsBetweenWith L201 joinSQLWith
+// L205 scanStoredRollupsForMaintenance L237 representativePoints L253 rawJSONToString
+// L272 rollupTagsFromJSON
+
 import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -192,14 +199,7 @@ func (s *Store) scanRollupRowsBetweenWith(ctx context.Context, q querier, metric
 }
 
 func joinSQLWith(parts []string, separator string) string {
-	if len(parts) == 0 {
-		return ""
-	}
-	out := parts[0]
-	for _, part := range parts[1:] {
-		out += separator + part
-	}
-	return out
+	return strings.Join(parts, separator)
 }
 
 func scanStoredRollupsForMaintenance(rows *sql.Rows, needDigest bool, compression float64) ([]storedRollup, error) {
@@ -270,9 +270,5 @@ func rawJSONToString(value any) (string, error) {
 }
 
 func rollupTagsFromJSON(raw string) (map[string]string, error) {
-	values, err := decodeMapString(raw)
-	if err != nil {
-		return nil, err
-	}
-	return cloneStringMap(values), nil
+	return decodeMapString(raw)
 }
