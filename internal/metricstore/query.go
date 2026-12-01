@@ -1,5 +1,10 @@
 package metricstore
 
+// Function index: L138 DownsampleInterval L156 QueryMetrics L361 needsTotalEntityCount
+// L380 validateMetricsQuery L469 UsesRawWindow L473 uniqueQueryIDs L484 checkQueryDefinitions
+// L498 querySeriesKey L505 buildQuerySeries L511 buildQuerySeriesOwned L668 FillMetricSeries
+// L673 fillMetricSeries L686 fillMetricSeriesOwned
+
 import (
 	"context"
 	"fmt"
