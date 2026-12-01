@@ -798,9 +798,16 @@ func pingMetricGroupsHaveData(groups map[string][]metric.AggregatePoint) bool {
 
 func publicPingStatsFromAggregateGroups(entityID string, groups publicPingMetricAggregateGroups, taskMap map[string]models.PingTask, taskFilter map[string]bool) []publicPingMetricTaskStats {
 	taskIDs := make(map[string]struct{})
-	for _, group := range []map[string][]metric.AggregatePoint{
-		groups.Avg, groups.Min, groups.Max, groups.Last, groups.P50, groups.P99, groups.StdDev, groups.Loss,
-	} {
+	// Only Avg and Loss contribute to the total required for an output row.
+	for _, group := range []map[string][]metric.AggregatePoint{groups.Avg, groups.Loss} {
+		if len(taskFilter) > 0 && len(taskFilter) < len(group) {
+			for taskID, enabled := range taskFilter {
+				if _, found := group[taskID]; enabled && found {
+					taskIDs[taskID] = struct{}{}
+				}
+			}
+			continue
+		}
 		for taskID := range group {
 			if len(taskFilter) == 0 || taskFilter[taskID] {
 				taskIDs[taskID] = struct{}{}
