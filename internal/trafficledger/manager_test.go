@@ -365,7 +365,9 @@ func TestSetDefaultTimezoneRefreshesInheritedCycleWindow(t *testing.T) {
 func TestCalibrationAndResetCommitBeforeChangingMemory(t *testing.T) {
 	manager, db := newTestManager(t)
 	ctx := context.Background()
-	at := time.Now().UTC()
+	// Keep both manual resets inside the monthly window created by UpdateConfig.
+	now := time.Now().UTC()
+	at := time.Date(now.Year(), now.Month(), 15, 12, 0, 0, 0, time.UTC)
 	if err := manager.UpdateConfig(ctx, "node-1", UpdateConfigRequest{CycleConfig: monthlyConfig()}, reportPtr("node-1", at, 100, 200, 1000)); err != nil {
 		t.Fatal(err)
 	}
