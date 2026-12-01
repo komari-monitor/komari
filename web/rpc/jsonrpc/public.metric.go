@@ -1,5 +1,17 @@
 package jsonrpc
 
+// Function index: L36 init L141 publicListMetricDefinitions L166 publicQueryMetrics L338 metricQueryRPCError
+// L352 loadPublicMetricPoints L392 publicMetricUsesRawWindow L396 publicGetPingMetricStats
+// L475 splitPublicMetricSeries L528 adaptiveFillPublicMetricSeries L536 publicMetricSeriesFromCore
+// L548 publicMetricTagsKey L575 clonePublicMetricTags L586 publicMetricEntityIDs L620 normalizeStringList
+// L639 firstMetricQueryTime L648 metricQueryTimeOrDefault L655 metricQueryHours L662 resolveMetricMaxPoints
+// L679 resolveMetricAggregation L693 resolveMetricFillEmpty L697 publicMetricValue
+// L713 loadPublicPingMetricAggregateGroups L771 groupPingMetricAggregatePointsByEntity
+// L788 pingMetricGroupsHaveData L799 publicPingStatsFromAggregateGroups L875 normalizePingMetricTaskIDs
+// L913 aggregatePointCount L921 publicPingLossRate L955 weightedAggregateValue L975 positiveAggregateMin
+// L992 positiveAggregateMax L1009 latestPositiveAggregate L1026 firstNonEmpty
+// L1035 normalizeMetricAggregation L1047 maxInt
+
 import (
 	"context"
 	"errors"
@@ -538,11 +550,14 @@ func publicMetricTagsKey(tags map[string]string) string {
 		return ""
 	}
 	keys := make([]string, 0, len(tags))
-	for key := range tags {
+	size := 0
+	for key, value := range tags {
+		size += len(key) + len(value) + 2
 		keys = append(keys, key)
 	}
 	slices.Sort(keys)
 	var b strings.Builder
+	b.Grow(size)
 	for _, key := range keys {
 		b.WriteString(key)
 		b.WriteByte('=')
