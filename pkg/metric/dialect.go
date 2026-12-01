@@ -1,5 +1,12 @@
 package metric
 
+// Function index: L77 newDialect L96 placeholder L101 jsonPlaceholder L106 jsonType
+// L111 autoIncrementPrimaryKey L116 insertDefinitionSQL L137 placeholder L142 jsonPlaceholder L147 jsonType
+// L152 autoIncrementPrimaryKey L157 insertDefinitionSQL L178 placeholder L183 jsonPlaceholder
+// L185 postgresBind L195 jsonType L200 autoIncrementPrimaryKey L205 insertDefinitionSQL L221 tableName
+// L231 insertDefinitionOnlySQL L245 sqlSingleQuote L271 sqlJSONPathQuoted L280 jsonExtractEquals
+// L287 jsonExtractEquals L294 jsonExtractEquals
+
 import (
 	"strconv"
 	"strings"
