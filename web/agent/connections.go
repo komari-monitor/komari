@@ -1,5 +1,14 @@
 package agent
 
+// L43  GetConnectedClients / SetConnectedClients / GetConnectedClient
+// L61  MarkV2Client / IsV2Client / DeleteClientConditionally / DeleteConnectedClients
+// L89  KeepAlivePresence / SetPresence
+// L117 GetAllOnlineUUIDs
+// L134 GetLatestReport / L147 GetLatestReportFor
+// L160 RecordReport
+// L187 GetRecentReports / L202 DeleteLatestReport
+// The per-agent ring buffer behind recentReports lives in recent_window.go.
+
 import (
 	"maps"
 	"sync"
@@ -12,8 +21,8 @@ import (
 var (
 	connectedClients = make(map[string]*connection.SafeConn)
 	v2Clients        = make(map[string]struct{})
-	latestReport     = make(map[string]*v2.Report)
-	recentReports    = make(map[string][]v2.Report)
+	latestReport     = make(map[string]v2.Report)
+	recentReports    = make(map[string]*recentWindow)
 	// presenceOnly stores online state for non-WebSocket agents.
 	// value keeps connectionID and a soft expiration to avoid flicker
 	presenceOnly = make(map[string]struct {
@@ -125,12 +134,25 @@ func GetAllOnlineUUIDs() []string {
 func GetLatestReport() map[string]*v2.Report {
 	mu.RLock()
 	defer mu.RUnlock()
-	reportCopy := make(map[string]*v2.Report)
+	reportCopy := make(map[string]*v2.Report, len(latestReport))
 	for k, v := range latestReport {
 		item := v
 		reportCopy[k] = &item
 	}
 	return reportCopy
+}
+
+// GetLatestReportFor returns a detached copy of one agent's latest report,
+// or nil when the agent has not reported yet.
+func GetLatestReportFor(uuid string) *v2.Report {
+	mu.RLock()
+	defer mu.RUnlock()
+	v, ok := latestReport[uuid]
+	if !ok {
+		return nil
+	}
+	item := v
+	return &item
 }
 
 // RecordReport updates the latest runtime state and keeps only the short raw
@@ -146,9 +168,8 @@ func RecordReport(report v2.Report) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if latest := latestReport[report.UUID]; latest == nil || !report.UpdatedAt.Before(latest.UpdatedAt) {
-		item := report
-		latestReport[report.UUID] = &item
+	if latest, ok := latestReport[report.UUID]; !ok || !report.UpdatedAt.Before(latest.UpdatedAt) {
+		latestReport[report.UUID] = report
 	}
 	cutoff := time.Now().UTC().Add(-recentReportRetention)
 	if report.UpdatedAt.Before(cutoff) {
