@@ -797,15 +797,14 @@ func publicPingStatsFromAggregateGroups(entityID string, groups publicPingMetric
 		groups.Avg, groups.Min, groups.Max, groups.Last, groups.P50, groups.P99, groups.StdDev, groups.Loss,
 	} {
 		for taskID := range group {
-			taskIDs[taskID] = struct{}{}
+			if len(taskFilter) == 0 || taskFilter[taskID] {
+				taskIDs[taskID] = struct{}{}
+			}
 		}
 	}
 
 	out := make([]publicPingMetricTaskStats, 0, len(taskIDs))
 	for taskID := range taskIDs {
-		if len(taskFilter) > 0 && !taskFilter[taskID] {
-			continue
-		}
 
 		total := aggregatePointCount(groups.Avg[taskID])
 		if total == 0 {
