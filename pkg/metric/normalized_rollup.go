@@ -36,21 +36,21 @@ type normalizedRollupRow struct {
 // dictionary lookups across buckets and tiers without retaining every series
 // id for the lifetime of the Store.
 type rollupDictionaryCache struct {
-	series      map[string]int64
+	series      map[rawSeriesKey]int64
 	labels      map[string]int64
 	resolutions map[int64]int64
 }
 
 func newRollupDictionaryCache() *rollupDictionaryCache {
 	return &rollupDictionaryCache{
-		series:      make(map[string]int64),
+		series:      make(map[rawSeriesKey]int64),
 		labels:      make(map[string]int64),
 		resolutions: make(map[int64]int64),
 	}
 }
 
 func (c *rollupDictionaryCache) seriesID(ctx context.Context, s *Store, tx *sql.Tx, metricName string, key rollupKey, tagsJSON string) (int64, error) {
-	cacheKey := metricName + "\x00" + key.entityID + "\x00" + key.tagsHash
+	cacheKey := rawSeriesKey{metricName: metricName, entityID: key.entityID, tagsHash: key.tagsHash}
 	if id, ok := c.series[cacheKey]; ok {
 		return id, nil
 	}
