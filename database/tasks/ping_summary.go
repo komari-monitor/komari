@@ -1,8 +1,12 @@
 package tasks
 
+// Function index: L59 SummarizePingRecords L136 SamplePingRecordsByTask L167 pingPercentiles
+// L175 pingPercentile
+
 import (
+	"cmp"
 	"math"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/komari-monitor/komari/database/models"
@@ -55,7 +59,8 @@ type pingTaskAccumulator struct {
 func SummarizePingRecords(recs []models.PingRecord) PingSummary {
 	clients := make(map[string]*pingClientAccumulator)
 	taskMap := make(map[uint]*pingTaskAccumulator)
-	for _, r := range recs {
+	for i := range recs {
+		r := &recs[i]
 		cs := clients[r.Client]
 		if cs == nil {
 			cs = &pingClientAccumulator{}
@@ -73,7 +78,7 @@ func SummarizePingRecords(recs []models.PingRecord) PingSummary {
 			ts.loss++
 			continue
 		}
-		if cs.min == 0 || r.Value < cs.min {
+		if cs.total-cs.loss == 1 || r.Value < cs.min {
 			cs.min = r.Value
 		}
 		if r.Value > cs.max {
@@ -81,7 +86,7 @@ func SummarizePingRecords(recs []models.PingRecord) PingSummary {
 		}
 		ts.valid++
 		ts.sum += r.Value
-		if ts.min == 0 || r.Value < ts.min {
+		if ts.valid == 1 || r.Value < ts.min {
 			ts.min = r.Value
 		}
 		if r.Value > ts.max {
@@ -132,20 +137,28 @@ func SamplePingRecordsByTask(recs []models.PingRecord, maxCount int) []models.Pi
 	if maxCount <= 0 || len(recs) <= maxCount {
 		return recs
 	}
-	groups := make(map[uint][]models.PingRecord)
-	for _, r := range recs {
-		groups[r.TaskId] = append(groups[r.TaskId], r)
+	groups := make(map[uint][]int)
+	for i := range recs {
+		id := recs[i].TaskId
+		groups[id] = append(groups[id], i)
 	}
+	byTime := func(a, b int) int { return recs[a].Time.Compare(recs[b].Time) }
 	meta := make([]sampling.Group[uint], 0, len(groups))
 	for id, points := range groups {
-		sort.Slice(points, func(i, j int) bool { return points[i].Time.Before(points[j].Time) })
-		groups[id] = points
 		meta = append(meta, sampling.Group[uint]{Key: id, Length: len(points)})
 	}
+	slices.SortFunc(meta, func(a, b sampling.Group[uint]) int { return cmp.Compare(a.Key, b.Key) })
 	targets := sampling.AllocateTargets(meta, maxCount)
 	out := make([]models.PingRecord, 0, maxCount)
-	for id, points := range groups {
-		out = append(out, sampling.SampleEvenly(points, targets[id])...)
+	for _, group := range meta {
+		if targets[group.Key] == 0 {
+			continue
+		}
+		points := groups[group.Key]
+		slices.SortStableFunc(points, byTime)
+		for _, i := range sampling.SampleEvenly(points, targets[group.Key]) {
+			out = append(out, recs[i])
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Time.Before(out[j].Time) })
 	return out
@@ -155,7 +168,7 @@ func pingPercentiles(values []int) (int, int) {
 	if len(values) == 0 {
 		return 0, 0
 	}
-	sort.Ints(values)
+	slices.Sort(values)
 	return pingPercentile(values, 0.50), pingPercentile(values, 0.99)
 }
 
