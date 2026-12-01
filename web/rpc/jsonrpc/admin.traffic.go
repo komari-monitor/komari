@@ -282,7 +282,7 @@ func adminUpdateClientTrafficConfig(ctx context.Context, req *rpc.JsonRpcRequest
 }
 
 func latestReportPtr(uuid string) *v2.Report {
-	return agent_runtime.GetLatestReport()[uuid]
+	return agent_runtime.GetLatestReportFor(uuid)
 }
 
 func adminCalibrateClientTraffic(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {

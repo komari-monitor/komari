@@ -1,11 +1,18 @@
 package jsonrpc
 
+// Function index: L35 parseUintKey L40 init L83 adminGetSessions L95 adminDeleteSession
+//   L128 adminDeleteAllSessions L139 adminGetSettings L147 adminGetLastRunVersion L167 metricKeysTouched
+//   L176 adminEditSettings L258 auditSettingsUpdate L282 removeRetiredLowResourceMode L288 mergedMetricConfig
+//   L329 validateMetricRollupSettingChanges L348 metricRollupSettingInt L398 toInt L415 adminClearAllRecords
+//   L424 adminOrderClients
+
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -259,7 +266,7 @@ func auditSettingsUpdate(ctx context.Context, beforeCfg, cfg map[string]interfac
 		for k := range cfg {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		if len(keys) > 0 {
 			message = "Update settings (no effective changes): " + strings.Join(keys, ", ")
 		} else {
@@ -436,11 +443,11 @@ func adminOrderClients(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 		}
 		items = append(items, orderItem{uuid: strings.TrimSpace(uuid), weight: weight})
 	}
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].weight != items[j].weight {
-			return items[i].weight < items[j].weight
+	slices.SortFunc(items, func(a, b orderItem) int {
+		if c := cmp.Compare(a.weight, b.weight); c != 0 {
+			return c
 		}
-		return items[i].uuid < items[j].uuid
+		return cmp.Compare(a.uuid, b.uuid)
 	})
 	uuids := make([]string, len(items))
 	for i, item := range items {

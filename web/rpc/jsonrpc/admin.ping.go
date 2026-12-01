@@ -1,9 +1,13 @@
 package jsonrpc
 
+// Function index: L23 init L51 adminAddPingTask L81 adminDeletePingTask L111 adminEditPingTask
+//   L177 adminGetAllPingTasks L185 adminOrderPingTask
+
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/komari-monitor/komari/database/auditlog"
@@ -203,11 +207,11 @@ func adminOrderPingTask(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 	for id, weight := range order {
 		items = append(items, item{id: id, weight: weight})
 	}
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].weight != items[j].weight {
-			return items[i].weight < items[j].weight
+	slices.SortFunc(items, func(a, b item) int {
+		if c := cmp.Compare(a.weight, b.weight); c != 0 {
+			return c
 		}
-		return items[i].id < items[j].id
+		return cmp.Compare(a.id, b.id)
 	})
 	parts := make([]string, 0, len(items))
 	for _, it := range items {

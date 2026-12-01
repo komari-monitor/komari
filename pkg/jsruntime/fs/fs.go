@@ -260,7 +260,7 @@ func (m *Module) Load(vm *moejs.Runtime, module *engine.Object) {
 			panic(native.GoError(vm, err))
 		}
 		data := buffer.Bytes(vm, moejs.Arg(args, 1))
-		if err := m.nodeWriteFile(path, data, fsMode(vm, moejs.Arg(args, 2), 0o666)); err != nil {
+		if err := m.nodeWriteFile(path, data, fsWriteMode(vm, moejs.Arg(args, 2))); err != nil {
 			panic(native.GoError(vm, err))
 		}
 		return native.From(vm, moejs.Undefined()), nil
@@ -270,7 +270,7 @@ func (m *Module) Load(vm *moejs.Runtime, module *engine.Object) {
 		if err != nil {
 			panic(native.GoError(vm, err))
 		}
-		file, err := m.nodeOpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, fsMode(vm, moejs.Arg(args, 2), 0o666))
+		file, err := m.nodeOpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, fsWriteMode(vm, moejs.Arg(args, 2)))
 		if err == nil {
 			_, writeErr := file.Write(buffer.Bytes(vm, moejs.Arg(args, 1)))
 			err = errors.Join(writeErr, file.Close())

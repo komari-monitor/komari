@@ -1,7 +1,11 @@
 package terminal
 
+// Function index: L31 pruneTerminatedSessionsLocked L39 recordTerminatedSessionLocked
+//   L51 peekTerminatedSession L68 consumeTerminatedSession L79 ListRecoverableSessions
+//   L131 TerminateRecoverableSessions L139 TerminateRecoverableSessionsWithClientID
+
 import (
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -107,11 +111,11 @@ func ListRecoverableSessions(userUUID string, isAPIKey bool, clientUUID string) 
 	}
 	TerminalSessionsMutex.Unlock()
 
-	sort.Slice(items, func(i, j int) bool {
-		if !items[i].createdAt.Equal(items[j].createdAt) {
-			return items[i].createdAt.Before(items[j].createdAt)
+	slices.SortFunc(items, func(a, b sortableSession) int {
+		if c := a.createdAt.Compare(b.createdAt); c != 0 {
+			return c
 		}
-		return items[i].item.RequestID < items[j].item.RequestID
+		return strings.Compare(a.item.RequestID, b.item.RequestID)
 	})
 
 	result := make([]RecoverableSession, len(items))

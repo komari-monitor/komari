@@ -1,9 +1,14 @@
 package metric
 
+// Function index: L29 AggregatePoints L97 sortAggregateGroupKeys L112 cloneStringMap L126 CalculateStats
+// L171 aggregateValue L230 counterRate L254 stdDevPop L274 percentile L278 sortedPointValues
+// L293 percentileSorted L313 alignTime
+
 import (
+	"cmp"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"time"
 )
 
@@ -32,8 +37,7 @@ func AggregatePoints(points []Point, query AggregateQuery) ([]AggregatePoint, er
 	points = sortedPoints(points)
 	groups := make(map[aggregateGroupKey][]Point)
 	seriesTags := make(map[aggregateSeriesKey]map[string]string)
-	for _, point := range points {
-		point = point.normalized()
+	for i, point := range points {
 		if point.MetricName == "" {
 			point.MetricName = query.MetricName
 		}
@@ -51,9 +55,17 @@ func AggregatePoints(points []Point, query AggregateQuery) ([]AggregatePoint, er
 			tagsHash:   tagsHash,
 		}
 		key := aggregateGroupKey{aggregateSeriesKey: series, bucket: bucket}
-		groups[key] = append(groups[key], point)
+		group := groups[key]
+		utc := point.Timestamp.UTC()
+		if group == nil && point.Timestamp == utc {
+			// Limit capacity so subsequent appends cannot overwrite the caller's samples.
+			groups[key] = points[i : i+1 : i+1]
+		} else {
+			point.Timestamp = utc
+			groups[key] = append(group, point)
+		}
 		if _, ok := seriesTags[series]; !ok {
-			seriesTags[series] = cloneStringMap(point.Tags)
+			seriesTags[series] = point.Tags
 		}
 	}
 
@@ -83,17 +95,17 @@ func AggregatePoints(points []Point, query AggregateQuery) ([]AggregatePoint, er
 }
 
 func sortAggregateGroupKeys(keys []aggregateGroupKey) {
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].bucket != keys[j].bucket {
-			return keys[i].bucket < keys[j].bucket
+	slices.SortFunc(keys, func(a, b aggregateGroupKey) int {
+		if c := cmp.Compare(a.bucket, b.bucket); c != 0 {
+			return c
 		}
-		if keys[i].metricName != keys[j].metricName {
-			return keys[i].metricName < keys[j].metricName
+		if c := cmp.Compare(a.metricName, b.metricName); c != 0 {
+			return c
 		}
-		if keys[i].entityID != keys[j].entityID {
-			return keys[i].entityID < keys[j].entityID
+		if c := cmp.Compare(a.entityID, b.entityID); c != 0 {
+			return c
 		}
-		return keys[i].tagsHash < keys[j].tagsHash
+		return cmp.Compare(a.tagsHash, b.tagsHash)
 	})
 }
 
@@ -118,20 +130,20 @@ func CalculateStats(points []Point) (Stats, error) {
 		return Stats{}, ErrNoData
 	}
 	points = sortedPoints(points)
-	avg, _ := aggregateValue(points, AggAvg)
-	min, _ := aggregateValue(points, AggMin)
-	max, _ := aggregateValue(points, AggMax)
-	sum, _ := aggregateValue(points, AggSum)
-	p50, _ := aggregateValue(points, AggP50)
-	p95, _ := aggregateValue(points, AggP95)
-	p99, _ := aggregateValue(points, AggP99)
-	first, _ := aggregateValue(points, AggFirst)
-	last, _ := aggregateValue(points, AggLast)
-	rate, _ := aggregateValue(points, AggRate)
+	min, max := points[0].Value, points[0].Value
+	var sum float64
+	for i := range points {
+		v := points[i].Value
+		sum += v
+		min = math.Min(min, v)
+		max = math.Max(max, v)
+	}
+	avg := sum / float64(len(points))
+	values := sortedPointValues(points)
 
 	var variance float64
-	for _, p := range points {
-		diff := p.Value - avg
+	for i := range points {
+		diff := points[i].Value - avg
 		variance += diff * diff
 	}
 
@@ -141,12 +153,12 @@ func CalculateStats(points []Point) (Stats, error) {
 		Max:    max,
 		Avg:    avg,
 		Sum:    sum,
-		P50:    p50,
-		P95:    p95,
-		P99:    p99,
-		First:  first,
-		Last:   last,
-		Rate:   rate,
+		P50:    percentileSorted(values, 0.50),
+		P95:    percentileSorted(values, 0.95),
+		P99:    percentileSorted(values, 0.99),
+		First:  points[0].Value,
+		Last:   points[len(points)-1].Value,
+		Rate:   counterRate(points),
 		Start:  points[0].Timestamp,
 		End:    points[len(points)-1].Timestamp,
 		StdDev: math.Sqrt(variance / float64(len(points))),
@@ -260,12 +272,16 @@ func stdDevPop(points []Point) float64 {
 //
 // percentile 提取点值、排序，并计算指定小数形式的百分位。
 func percentile(points []Point, p float64) float64 {
+	return percentileSorted(sortedPointValues(points), p)
+}
+
+func sortedPointValues(points []Point) []float64 {
 	values := make([]float64, len(points))
 	for i, point := range points {
 		values[i] = point.Value
 	}
-	sort.Float64s(values)
-	return percentileSorted(values, p)
+	slices.Sort(values)
+	return values
 }
 
 // percentileSorted returns the linear-interpolation percentile of an
@@ -300,6 +316,9 @@ func alignTime(t time.Time, interval time.Duration) time.Time {
 	// Floor division toward negative infinity so timestamps before the Unix
 	// epoch (negative nanos) align to the bucket start rather than rounding up.
 	// Go's % returns a remainder with the dividend's sign, so normalize it.
-	rem := ((nano % size) + size) % size
+	rem := nano % size
+	if rem < 0 {
+		rem += size
+	}
 	return time.Unix(0, nano-rem).UTC()
 }

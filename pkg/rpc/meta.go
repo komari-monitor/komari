@@ -1,11 +1,13 @@
 package rpc
 
+// Function index: L39 getMetaUnsafe L47 ensureMeta L59 RegisterMeta L72 RegisterWithMeta L85 listMetas
+
 // meta.go
 // 为已注册的 RPC 方法维护可选的帮助/描述信息，供 rpc.help 使用。
 // 不影响原有 Register 行为；未显式附加元数据时会自动生成仅包含名称的占位。
 
 import (
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -101,6 +103,6 @@ func listMetas(includeInternal bool) []*MethodMeta {
 			out = append(out, &MethodMeta{Name: n})
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	slices.SortFunc(out, func(a, b *MethodMeta) int { return strings.Compare(a.Name, b.Name) })
 	return out
 }

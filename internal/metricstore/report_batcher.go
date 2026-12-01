@@ -1,5 +1,21 @@
 package metricstore
 
+// Report batcher: the shared background writer that drains queued agent
+// reports and ping records into the metric store. Per-agent traffic counter
+// state lives in traffic_state.go; queue helpers live in batch_queue.go.
+//
+// Function index:
+//   StartReportBatcher            L75  start the shared worker
+//   StopReportBatcher             L92  flush, then stop
+//   FlushReportBatch              L127 synchronous flush for tests and handoff
+//   WriteReport                   L159 enqueue one report, or write directly
+//   reportBatchWorker.enqueue     L188 bounded report enqueue
+//   reportBatchWorker.run         L209 ticker and request loop
+//   reportBatchWorker.enqueuePing L247 bounded ping enqueue
+//   writePendingReports           L270 commit, or keep for retry
+//   writePendingPingRecords       L283 commit pings in slices
+//   writeReportBatch              L302 restore counters, map points, commit
+
 import (
 	"context"
 	"errors"
@@ -14,27 +30,7 @@ import (
 	v2 "github.com/komari-monitor/komari/protocol/v2"
 )
 
-type reportTrafficState struct {
-	mu sync.Mutex
-
-	reportTrafficValues
-}
-
-type reportTrafficValues struct {
-	initialized bool
-	timestamp   time.Time
-	hasUp       bool
-	totalUp     int64
-	totalUpAt   time.Time
-	hasDown     bool
-	totalDown   int64
-	totalDownAt time.Time
-}
-
-var (
-	reportTrafficStates sync.Map
-	reportWriteMu       sync.Mutex
-)
+var reportWriteMu sync.Mutex
 
 const (
 	reportBatchInterval     = 3 * time.Second
@@ -64,12 +60,14 @@ type reportBatchRequest struct {
 }
 
 type reportBatchWorker struct {
-	mu        sync.Mutex
-	queue     chan v2.Report
-	pingQueue chan models.PingRecord
-	requests  chan reportBatchRequest
-	done      chan struct{}
-	stopping  bool
+	mu                 sync.Mutex
+	queue              chan v2.Report
+	pingQueue          chan models.PingRecord
+	requests           chan reportBatchRequest
+	done               chan struct{}
+	stopping           bool
+	reportsOutstanding int
+	pingsOutstanding   int
 }
 
 // StartReportBatcher starts the shared report writer. Exact samples are kept in
@@ -184,7 +182,7 @@ func WriteReport(ctx context.Context, report v2.Report) (v2.Report, error) {
 	if err != nil {
 		return v2.Report{}, err
 	}
-	return saved[0], nil
+	return saved, nil
 }
 
 func (w *reportBatchWorker) enqueue(ctx context.Context, report v2.Report) error {
@@ -196,8 +194,12 @@ func (w *reportBatchWorker) enqueue(ctx context.Context, report v2.Report) error
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if w.reportsOutstanding >= cap(w.queue) {
+		return ErrReportBatchQueueFull
+	}
 	select {
 	case w.queue <- report:
+		w.reportsOutstanding++
 		return nil
 	default:
 		return ErrReportBatchQueueFull
@@ -210,15 +212,21 @@ func (w *reportBatchWorker) run() {
 
 	var pending []v2.Report
 	var pendingPings []models.PingRecord
+	flush := func(ctx context.Context) error {
+		pending = drainQueueInto(pending, w.queue, cap(w.queue))
+		pendingPings = drainQueueInto(pendingPings, w.pingQueue, cap(w.pingQueue))
+		reports, pings := len(pending), len(pendingPings)
+		err := errors.Join(writePendingReports(ctx, &pending), writePendingPingRecords(ctx, &pendingPings))
+		w.mu.Lock()
+		w.reportsOutstanding -= reports - len(pending)
+		w.pingsOutstanding -= pings - len(pendingPings)
+		w.mu.Unlock()
+		return err
+	}
 	for {
 		select {
 		case request := <-w.requests:
-			pending = append(pending, drainQueue(w.queue, reportBatchQueueSize)...)
-			pendingPings = append(pendingPings, drainQueue(w.pingQueue, pingBatchQueueSize)...)
-			err := errors.Join(
-				writePendingReports(request.ctx, &pending),
-				writePendingPingRecords(request.ctx, &pendingPings),
-			)
+			err := flush(request.ctx)
 			if request.stop {
 				if err != nil {
 					logger.Errorf("metricstore", "failed to flush metric report batch during shutdown: %v", err)
@@ -229,12 +237,7 @@ func (w *reportBatchWorker) run() {
 			}
 			request.done <- err
 		case <-ticker.C:
-			pendingPings = append(pendingPings, drainQueue(w.pingQueue, pingBatchQueueSize)...)
-			if err := writePendingPingRecords(context.Background(), &pendingPings); err != nil {
-				logger.Errorf("metricstore", "failed to flush ping batch: %v", err)
-			}
-			pending = append(pending, drainQueue(w.queue, reportBatchQueueSize)...)
-			if err := writePendingReports(context.Background(), &pending); err != nil {
+			if err := flush(context.Background()); err != nil {
 				logger.Errorf("metricstore", "failed to flush metric report batch: %v", err)
 			}
 		}
@@ -250,30 +253,16 @@ func (w *reportBatchWorker) enqueuePing(ctx context.Context, record models.PingR
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if w.pingsOutstanding >= cap(w.pingQueue) {
+		return ErrPingBatchQueueFull
+	}
 	select {
 	case w.pingQueue <- record:
+		w.pingsOutstanding++
 		return nil
 	default:
 		return ErrPingBatchQueueFull
 	}
-}
-
-// drainQueue takes up to limit queued items without blocking.
-func drainQueue[T any](queue <-chan T, limit int) []T {
-	n := min(len(queue), limit)
-	if n <= 0 {
-		return nil
-	}
-	items := make([]T, 0, n)
-	for len(items) < limit {
-		select {
-		case item := <-queue:
-			items = append(items, item)
-		default:
-			return items
-		}
-	}
-	return items
 }
 
 // writePendingReports commits all pending reports as one batch and keeps them
@@ -287,7 +276,7 @@ func writePendingReports(ctx context.Context, pending *[]v2.Report) error {
 	if _, err := writeReportBatch(writeCtx, *pending); err != nil {
 		return err
 	}
-	*pending = (*pending)[:0]
+	consumePending(pending, len(*pending))
 	return nil
 }
 
@@ -303,17 +292,19 @@ func writePendingPingRecords(ctx context.Context, pending *[]models.PingRecord) 
 		if err != nil {
 			return err
 		}
-		*pending = (*pending)[batchSize:]
+		consumePending(pending, batchSize)
 	}
 	return nil
 }
 
-func writeReportBatch(ctx context.Context, reports []v2.Report) ([]v2.Report, error) {
+// writeReportBatch commits the batch without copying it and returns the first
+// report with its adjusted timestamp, for the single-report direct path.
+func writeReportBatch(ctx context.Context, reports []v2.Report) (v2.Report, error) {
 	if len(reports) == 0 {
-		return nil, nil
+		return v2.Report{}, nil
 	}
 	if err := storeOperations.AcquireShared(ctx); err != nil {
-		return nil, fmt.Errorf("wait for metric store operation before writing reports: %w", err)
+		return v2.Report{}, fmt.Errorf("wait for metric store operation before writing reports: %w", err)
 	}
 	defer storeOperations.ReleaseShared()
 
@@ -324,16 +315,14 @@ func writeReportBatch(ctx context.Context, reports []v2.Report) ([]v2.Report, er
 
 	s := GetStore()
 	if s == nil {
-		return nil, fmt.Errorf("metric store not enabled")
+		return v2.Report{}, fmt.Errorf("metric store not enabled")
 	}
 
-	prepared := make([]v2.Report, len(reports))
-	copy(prepared, reports)
+	var first v2.Report
 	points := make([]metric.Point, 0, len(reports)*20)
 	pendingStates := make(map[*reportTrafficState]reportTrafficValues)
-	for i, report := range prepared {
-		stateValue, _ := reportTrafficStates.LoadOrStore(report.UUID, &reportTrafficState{})
-		state := stateValue.(*reportTrafficState)
+	for i, report := range reports {
+		state := trafficStateFor(report.UUID)
 		values, ok := pendingStates[state]
 		if !ok {
 			state.mu.Lock()
@@ -377,7 +366,7 @@ func writeReportBatch(ctx context.Context, reports []v2.Report) ([]v2.Report, er
 		if values.hasDown && !values.totalDownAt.IsZero() && report.UpdatedAt.Sub(values.totalDownAt) <= maxTrafficReportGap {
 			trafficDown = TrafficCounterDelta(report.Network.TotalDown, values.totalDown)
 		}
-		points = append(points, reportMetricPoints(report, trafficUp, trafficDown)...)
+		points = appendReportMetricPoints(points, report, trafficUp, trafficDown)
 		values.timestamp = report.UpdatedAt
 		values.hasUp = true
 		values.totalUp = report.Network.TotalUp
@@ -386,11 +375,13 @@ func writeReportBatch(ctx context.Context, reports []v2.Report) ([]v2.Report, er
 		values.totalDown = report.Network.TotalDown
 		values.totalDownAt = report.UpdatedAt
 		pendingStates[state] = values
-		prepared[i] = report
+		if i == 0 {
+			first = report
+		}
 	}
 
 	if err := s.WriteBatch(ctx, points); err != nil {
-		return nil, err
+		return v2.Report{}, err
 	}
 
 	// Advance counters and timestamps only after success. Retried batches
@@ -401,5 +392,5 @@ func writeReportBatch(ctx context.Context, reports []v2.Report) ([]v2.Report, er
 		state.mu.Unlock()
 	}
 
-	return prepared, nil
+	return first, nil
 }

@@ -1,5 +1,9 @@
 package metric
 
+// Function index: L27 rebuildStaleIndexes L53 rebuildIndex L80 indexColumnsQuery L106 indexColumns
+// L126 collectIndexColumns L151 indexColumnsFromDDL L164 normalizeIndexColumn L176 sameIndexColumns
+// L189 dropIndex
+
 import (
 	"context"
 	"database/sql"
@@ -87,8 +91,8 @@ func (s *Store) indexColumnsQuery(index normalizedIndex) (string, []any) {
 		// pg_get_indexdef 直接返回索引 DDL，可与 SQLite 共用解析器，避免依赖
 		// pg_index.indkey 的排序与 int2vector 转换（这两者在不同版本上行为不同）。
 		return "SELECT pg_get_indexdef(c.oid) FROM pg_class c " +
-			"JOIN pg_namespace n ON n.oid = c.relnamespace " +
-			"WHERE c.relname = " + s.dialect.placeholder(1) + " AND c.relkind = 'i'",
+				"JOIN pg_namespace n ON n.oid = c.relnamespace " +
+				"WHERE c.relname = " + s.dialect.placeholder(1) + " AND c.relkind = 'i'",
 			[]any{index.name}
 	default:
 		return "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", []any{index.name}
@@ -151,37 +155,32 @@ func indexColumnsFromDDL(statement string) []string {
 		return nil
 	}
 	parts := strings.Split(statement[open+1:closing], ",")
-	columns := make([]string, 0, len(parts))
-	for _, part := range parts {
-		columns = append(columns, normalizeIndexColumn(part))
+	for i, part := range parts {
+		parts[i] = normalizeIndexColumn(part)
 	}
-	return columns
+	return parts
 }
 
 func normalizeIndexColumn(column string) string {
-	column = strings.ToLower(strings.TrimSpace(column))
 	// Drop ASC/DESC, COLLATE, and operator-class suffixes before unquoting, so a
 	// quoted name followed by a direction still reduces to the bare column.
-	if fields := strings.Fields(column); len(fields) > 0 {
-		column = fields[0]
+	for token := range strings.FieldsSeq(column) {
+		return strings.ToLower(strings.Trim(token, "\"\x60'[]"))
 	}
-	return strings.Trim(column, "\"\x60'[]")
+	return ""
 }
 
 // sameIndexColumns compares a stored column list with a declared one.
 //
 // sameIndexColumns 比较存储的列顺序和声明的列顺序是否一致。
 func sameIndexColumns(existing []string, declared string) bool {
-	want := strings.Split(declared, ",")
-	if len(existing) != len(want) {
-		return false
-	}
-	for i, column := range want {
-		if existing[i] != normalizeIndexColumn(column) {
+	for column := range strings.SplitSeq(declared, ",") {
+		if len(existing) == 0 || existing[0] != normalizeIndexColumn(column) {
 			return false
 		}
+		existing = existing[1:]
 	}
-	return true
+	return len(existing) == 0
 }
 
 // dropIndex removes one normalized index when it exists.

@@ -7,6 +7,7 @@ import (
 
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
+	"github.com/komari-monitor/komari/internal/config"
 	"github.com/komari-monitor/komari/pkg/rpc"
 )
 
@@ -105,6 +106,25 @@ func TestClientLifecycleAuditLogsIncludeNameAndChanges(t *testing.T) {
 }
 
 func TestSettingsAndDBExecAuditLogsRetainContextAndRedactSecrets(t *testing.T) {
+	db := dbcore.GetDBInstance()
+	keys := []string{"sitename", "api_key"}
+	var original []config.ConfigItem
+	if err := db.Where("key IN ?", keys).Find(&original).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Where("key IN ?", keys).Delete(&config.ConfigItem{}).Error; err != nil {
+			t.Error(err)
+		}
+		if len(original) > 0 {
+			if err := db.Create(&original).Error; err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	if err := db.Where("key IN ?", keys).Delete(&config.ConfigItem{}).Error; err != nil {
+		t.Fatal(err)
+	}
 	ctx := testAuditContext("192.0.2.11", "actor-admin-2")
 
 	if _, rpcErr := adminEditSettings(ctx, &rpc.JsonRpcRequest{

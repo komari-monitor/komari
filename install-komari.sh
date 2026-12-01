@@ -1129,7 +1129,8 @@ install_binary() {
 
     install_dependencies
 
-    local arch=$(detect_arch)
+    local arch download_url
+    arch=$(detect_arch) || return 1
     log_info "$(msg detected_arch "$arch")"
 
     log_step "$(msg create_install_dir "$INSTALL_DIR")"
@@ -1138,8 +1139,7 @@ install_binary() {
     log_step "$(msg create_data_dir "$DATA_DIR")"
     mkdir -p "$DATA_DIR"
 
-    local download_url=$(get_download_url "$arch")
-    if [ $? -ne 0 ]; then
+    if ! download_url=$(get_download_url "$arch"); then
         ui_msgbox "$(msg title_error)" "$(msg download_url_failed)"
         return 1
     fi
@@ -1264,8 +1264,14 @@ upgrade_komari() {
     select_edition
     select_channel
 
+    local arch download_url
+    arch=$(detect_arch) || return 1
+    if ! download_url=$(get_download_url "$arch"); then
+        ui_msgbox "$(msg title_error)" "$(msg download_url_failed)"
+        return 1
+    fi
     log_step "$(msg stopping_service)"
-    systemctl stop ${SERVICE_NAME}.service
+    systemctl stop "${SERVICE_NAME}.service" || return 1
 
     log_step "$(msg clearing_backups)"
     rm -f -- "${BINARY_PATH}.backup."*
@@ -1273,20 +1279,10 @@ upgrade_komari() {
     local backup_path="${BINARY_PATH}.backup.$(date +%Y%m%d_%H%M%S)"
     progress_add "$(msg progress_backup)"
     log_step "$(msg backing_up)"
-    if ! cp "$BINARY_PATH" "$backup_path"; then
+    if ! cp -p "$BINARY_PATH" "$backup_path"; then
         log_error "$(msg backup_failed_log)"
         systemctl start ${SERVICE_NAME}.service
         ui_msgbox "$(msg title_error)" "$(msg backup_failed)"
-        return 1
-    fi
-
-    local arch=$(detect_arch)
-    local download_url=$(get_download_url "$arch")
-    if [ $? -ne 0 ]; then
-        log_error "$(msg download_url_failed_log)"
-        mv "$backup_path" "$BINARY_PATH"
-        systemctl start ${SERVICE_NAME}.service
-        ui_msgbox "$(msg title_error)" "$(msg download_url_failed_restore)"
         return 1
     fi
 
@@ -1304,13 +1300,14 @@ upgrade_komari() {
 
     progress_add "$(msg progress_restart)"
     log_step "$(msg restart_start)"
-    systemctl start ${SERVICE_NAME}.service
-
-    if systemctl is-active --quiet ${SERVICE_NAME}.service; then
+    if systemctl start "${SERVICE_NAME}.service" && systemctl is-active --quiet "${SERVICE_NAME}.service"; then
         progress_add "$(msg progress_complete)"
         ui_msgbox "$(msg title_upgrade_complete)" "$(msg upgrade_success "$EDITION_NAME" "$CHANNEL_NAME")"
     else
+        systemctl stop "${SERVICE_NAME}.service"
+        mv -- "$backup_path" "$BINARY_PATH" && systemctl start "${SERVICE_NAME}.service"
         ui_msgbox "$(msg title_error)" "$(msg upgrade_start_failed)"
+        return 1
     fi
 }
 

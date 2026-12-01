@@ -1,7 +1,14 @@
 package metric
 
+// Function index: L77 newDialect L96 placeholder L101 jsonPlaceholder L106 jsonType
+// L111 autoIncrementPrimaryKey L116 insertDefinitionSQL L137 placeholder L142 jsonPlaceholder L147 jsonType
+// L152 autoIncrementPrimaryKey L157 insertDefinitionSQL L178 placeholder L183 jsonPlaceholder
+// L185 postgresBind L195 jsonType L200 autoIncrementPrimaryKey L205 insertDefinitionSQL L221 tableName
+// L231 insertDefinitionOnlySQL L245 sqlSingleQuote L271 sqlJSONPathQuoted L280 jsonExtractEquals
+// L287 jsonExtractEquals L294 jsonExtractEquals
+
 import (
-	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -107,7 +114,7 @@ func (sqliteDialect) autoIncrementPrimaryKey() string { return "INTEGER PRIMARY 
 //
 // insertDefinitionSQL 构造 SQLite 指标定义 upsert SQL。
 func (sqliteDialect) insertDefinitionSQL(t tables) string {
-	return fmt.Sprintf(`INSERT INTO %s
+	return "INSERT INTO " + t.definitions + `
 		(name, type, unit, description, retention_days, metadata, created_at_milli, updated_at_milli)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(name) DO UPDATE SET
@@ -116,7 +123,7 @@ func (sqliteDialect) insertDefinitionSQL(t tables) string {
 			description = excluded.description,
 			retention_days = excluded.retention_days,
 			metadata = excluded.metadata,
-			updated_at_milli = excluded.updated_at_milli`, t.definitions)
+			updated_at_milli = excluded.updated_at_milli`
 }
 
 // mysqlDialect implements SQL rendering for MySQL.
@@ -148,7 +155,7 @@ func (mysqlDialect) autoIncrementPrimaryKey() string { return "BIGINT AUTO_INCRE
 //
 // insertDefinitionSQL 构造 MySQL 指标定义 upsert SQL。
 func (mysqlDialect) insertDefinitionSQL(t tables) string {
-	return fmt.Sprintf(`INSERT INTO %s
+	return "INSERT INTO " + t.definitions + `
 		(name, type, unit, description, retention_days, metadata, created_at_milli, updated_at_milli)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE
@@ -157,7 +164,7 @@ func (mysqlDialect) insertDefinitionSQL(t tables) string {
 			description = VALUES(description),
 			retention_days = VALUES(retention_days),
 			metadata = VALUES(metadata),
-			updated_at_milli = VALUES(updated_at_milli)`, t.definitions)
+			updated_at_milli = VALUES(updated_at_milli)`
 }
 
 // postgresDialect implements SQL rendering for PostgreSQL.
@@ -168,12 +175,19 @@ type postgresDialect struct{}
 // placeholder returns a bind placeholder for this SQL dialect.
 //
 // placeholder 返回 PostgreSQL 的编号绑定参数占位符。
-func (postgresDialect) placeholder(n int) string { return fmt.Sprintf("$%d", n) }
+func (postgresDialect) placeholder(n int) string { return postgresBind(n, "") }
 
 // jsonPlaceholder returns a bind placeholder for JSON values.
 //
 // jsonPlaceholder 返回 PostgreSQL JSONB 值的绑定参数占位符。
-func (postgresDialect) jsonPlaceholder(n int) string { return fmt.Sprintf("$%d::jsonb", n) }
+func (postgresDialect) jsonPlaceholder(n int) string { return postgresBind(n, "::jsonb") }
+
+func postgresBind(n int, suffix string) string {
+	var buf [32]byte
+	buf[0] = '$'
+	digits := strconv.AppendInt(buf[:1], int64(n), 10)
+	return string(append(digits, suffix...))
+}
 
 // jsonType returns the SQL column type used for JSON values.
 //
@@ -189,7 +203,7 @@ func (postgresDialect) autoIncrementPrimaryKey() string { return "BIGSERIAL PRIM
 //
 // insertDefinitionSQL 构造 PostgreSQL 指标定义 upsert SQL。
 func (postgresDialect) insertDefinitionSQL(t tables) string {
-	return fmt.Sprintf(`INSERT INTO %s
+	return "INSERT INTO " + t.definitions + `
 		(name, type, unit, description, retention_days, metadata, created_at_milli, updated_at_milli)
 		VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8)
 		ON CONFLICT(name) DO UPDATE SET
@@ -198,7 +212,7 @@ func (postgresDialect) insertDefinitionSQL(t tables) string {
 			description = EXCLUDED.description,
 			retention_days = EXCLUDED.retention_days,
 			metadata = EXCLUDED.metadata,
-			updated_at_milli = EXCLUDED.updated_at_milli`, t.definitions)
+			updated_at_milli = EXCLUDED.updated_at_milli`
 }
 
 // tableName combines a table prefix and logical table name.
@@ -216,17 +230,11 @@ func tableName(prefix, name string) string {
 // CreateMetric 保持“只创建”语义；重复名称会暴露为唯一约束错误。
 func insertDefinitionOnlySQL(d dialect, t tables) string {
 	cols := "(name, type, unit, description, retention_days, metadata, created_at_milli, updated_at_milli)"
-	ph := []string{
-		d.placeholder(1),
-		d.placeholder(2),
-		d.placeholder(3),
-		d.placeholder(4),
-		d.placeholder(5),
-		d.jsonPlaceholder(6),
-		d.placeholder(7),
-		d.placeholder(8),
+	binds := "?, ?, ?, ?, ?, ?, ?, ?"
+	if _, ok := d.(postgresDialect); ok {
+		binds = "$1, $2, $3, $4, $5, $6::jsonb, $7, $8"
 	}
-	return fmt.Sprintf("INSERT INTO %s %s VALUES (%s)", t.definitions, cols, strings.Join(ph, ", "))
+	return "INSERT INTO " + t.definitions + " " + cols + " VALUES (" + binds + ")"
 }
 
 // sqlSingleQuote escapes a string for safe inclusion inside a single-quoted SQL
@@ -270,14 +278,14 @@ func sqlJSONPathQuoted(key string) string {
 //
 // jsonExtractEquals 构造 SQLite JSON 字段等值过滤表达式。
 func (sqliteDialect) jsonExtractEquals(column, key, placeholder string) string {
-	return fmt.Sprintf("json_extract(%s, '%s') = %s", column, sqlJSONPathQuoted(key), placeholder)
+	return "json_extract(" + column + ", '" + sqlJSONPathQuoted(key) + "') = " + placeholder
 }
 
 // jsonExtractEquals renders a JSON equality predicate.
 //
 // jsonExtractEquals 构造 MySQL JSON 字段等值过滤表达式。
 func (mysqlDialect) jsonExtractEquals(column, key, placeholder string) string {
-	return fmt.Sprintf("JSON_UNQUOTE(JSON_EXTRACT(%s, '%s')) = %s", column, sqlJSONPathQuoted(key), placeholder)
+	return "JSON_UNQUOTE(JSON_EXTRACT(" + column + ", '" + sqlJSONPathQuoted(key) + "')) = " + placeholder
 }
 
 // jsonExtractEquals renders a JSON equality predicate.
@@ -287,5 +295,5 @@ func (postgresDialect) jsonExtractEquals(column, key, placeholder string) string
 	// PostgreSQL's ->> takes the key as a plain text literal (not a JSON path),
 	// so a dot or hyphen in the key is harmless; only single quotes need SQL
 	// escaping.
-	return fmt.Sprintf("%s->>'%s' = %s", column, sqlSingleQuote(key), placeholder)
+	return column + "->>'" + sqlSingleQuote(key) + "' = " + placeholder
 }

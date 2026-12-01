@@ -1,9 +1,14 @@
 package metricstore
 
+// Function index: L138 DownsampleInterval L156 QueryMetrics L361 needsTotalEntityCount
+// L380 validateMetricsQuery L469 UsesRawWindow L473 uniqueQueryIDs L484 checkQueryDefinitions
+// L498 querySeriesKey L505 buildQuerySeries L511 buildQuerySeriesOwned L668 FillMetricSeries
+// L673 fillMetricSeries L686 fillMetricSeriesOwned
+
 import (
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -544,15 +549,18 @@ func buildQuerySeriesOwned(ctx context.Context, req MetricsQuery, result Metrics
 				}
 				series.Points = append(series.Points, value)
 			}
+			// Keep value pointers independent of the source and bound the backing storage held by one point.
+			var values []float64
 			if result.IsRaw {
 				for i, p := range result.Raw[spec.Name] {
 					if i%256 == 0 {
 						if err := ctx.Err(); err != nil {
 							return nil, err
 						}
+						values = make([]float64, min(256, len(result.Raw[spec.Name])-i))
 					}
-					v := p.Value
-					add(p.EntityID, p.Tags, p.SeriesIdentity, MetricValue{Time: p.Timestamp, Value: &v, Count: 1, Tags: p.Tags, Labels: p.Labels})
+					values[i%256] = p.Value
+					add(p.EntityID, p.Tags, p.SeriesIdentity, MetricValue{Time: p.Timestamp, Value: &values[i%256], Count: 1, Tags: p.Tags, Labels: p.Labels})
 				}
 			} else {
 				for i, p := range result.Values[spec.Name][agg] {
@@ -560,9 +568,10 @@ func buildQuerySeriesOwned(ctx context.Context, req MetricsQuery, result Metrics
 						if err := ctx.Err(); err != nil {
 							return nil, err
 						}
+						values = make([]float64, min(256, len(result.Values[spec.Name][agg])-i))
 					}
-					v := p.Value
-					add(p.EntityID, p.Tags, p.SeriesIdentity, MetricValue{Time: p.Bucket, Value: &v, Count: p.Count, Tags: p.Tags})
+					values[i%256] = p.Value
+					add(p.EntityID, p.Tags, p.SeriesIdentity, MetricValue{Time: p.Bucket, Value: &values[i%256], Count: p.Count, Tags: p.Tags})
 				}
 			}
 			if detach {
@@ -621,13 +630,13 @@ func buildQuerySeriesOwned(ctx context.Context, req MetricsQuery, result Metrics
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			sort.Strings(keys)
+			slices.Sort(keys)
 			for _, key := range keys {
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
 				series := *groups[key]
-				sort.SliceStable(series.Points, func(i, j int) bool { return series.Points[i].Time.Before(series.Points[j].Time) })
+				slices.SortStableFunc(series.Points, func(a, b MetricValue) int { return a.Time.Compare(b.Time) })
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
@@ -678,7 +687,9 @@ func fillMetricSeriesOwned(ctx context.Context, series MetricSeries, start, end 
 	if err := ctx.Err(); err != nil {
 		return series, err
 	}
-	deltas := make([]time.Duration, 0, len(series.Points))
+	var deltas []time.Duration
+	var firstDelta time.Duration
+	positive := 0
 	for i := 1; i < len(series.Points); i++ {
 		if i%256 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -686,18 +697,31 @@ func fillMetricSeriesOwned(ctx context.Context, series MetricSeries, start, end 
 			}
 		}
 		if d := series.Points[i].Time.Sub(series.Points[i-1].Time); d > 0 {
-			deltas = append(deltas, d)
+			if positive == 0 {
+				firstDelta = d
+			} else if deltas == nil && d != firstDelta {
+				deltas = make([]time.Duration, positive, len(series.Points)-1)
+				for j := range deltas {
+					deltas[j] = firstDelta
+				}
+			}
+			positive++
+			if deltas != nil {
+				deltas = append(deltas, d)
+			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return series, err
 	}
 	expected := series.Interval
-	if len(deltas) >= 2 {
-		sort.Slice(deltas, func(i, j int) bool { return deltas[i] < deltas[j] })
-		if observed := deltas[(len(deltas)-1)/4]; observed > expected {
-			expected = observed
+	if positive >= 2 {
+		observed := firstDelta
+		if deltas != nil {
+			slices.Sort(deltas)
+			observed = deltas[(len(deltas)-1)/4]
 		}
+		expected = max(expected, observed)
 	}
 	if err := ctx.Err(); err != nil {
 		return series, err

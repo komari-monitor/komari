@@ -1,10 +1,23 @@
 package jsonrpc
 
+// Function index: L36 init L141 publicListMetricDefinitions L166 publicQueryMetrics L338 metricQueryRPCError
+// L352 loadPublicMetricPoints L392 publicMetricUsesRawWindow L396 publicGetPingMetricStats
+// L475 splitPublicMetricSeries L528 adaptiveFillPublicMetricSeries L536 publicMetricSeriesFromCore
+// L548 publicMetricTagsKey L575 clonePublicMetricTags L586 publicMetricEntityIDs L620 normalizeStringList
+// L639 firstMetricQueryTime L648 metricQueryTimeOrDefault L655 metricQueryHours L662 resolveMetricMaxPoints
+// L679 resolveMetricAggregation L693 resolveMetricFillEmpty L697 publicMetricValue
+// L713 loadPublicPingMetricAggregateGroups L771 groupPingMetricAggregatePointsByEntity
+// L788 pingMetricGroupsHaveData L799 publicPingStatsFromAggregateGroups L875 normalizePingMetricTaskIDs
+// L913 aggregatePointCount L921 publicPingLossRate L955 weightedAggregateValue L975 positiveAggregateMin
+// L992 positiveAggregateMax L1009 latestPositiveAggregate L1026 firstNonEmpty
+// L1035 normalizeMetricAggregation L1047 maxInt
+
 import (
 	"context"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -436,11 +449,11 @@ func publicGetPingMetricStats(ctx context.Context, req *rpc.JsonRpcRequest) (any
 		stats = append(stats, publicPingStatsFromAggregateGroups(entityID, groupsByEntity[entityID], taskMap, taskFilter)...)
 	}
 
-	sort.Slice(stats, func(i, j int) bool {
-		if stats[i].EntityID != stats[j].EntityID {
-			return stats[i].EntityID < stats[j].EntityID
+	slices.SortFunc(stats, func(a, b publicPingMetricTaskStats) int {
+		if c := strings.Compare(a.EntityID, b.EntityID); c != 0 {
+			return c
 		}
-		return stats[i].TaskID < stats[j].TaskID
+		return strings.Compare(a.TaskID, b.TaskID)
 	})
 
 	return publicPingMetricStatsResponse{
@@ -466,7 +479,7 @@ func splitPublicMetricSeries(base publicMetricSeries) []publicMetricSeries {
 	}
 
 	groups := make(map[string]*publicMetricSeriesGroup)
-	order := make([]string, 0)
+	var order []*publicMetricSeriesGroup
 	for _, point := range base.Points {
 		entityID := base.EntityID
 		if point.entityID != "" {
@@ -484,23 +497,20 @@ func splitPublicMetricSeries(base publicMetricSeries) []publicMetricSeries {
 				tags:     clonePublicMetricTags(tags),
 			}
 			groups[key] = group
-			order = append(order, key)
+			order = append(order, group)
 		}
 		group.points = append(group.points, point)
 	}
 
-	sort.SliceStable(order, func(i, j int) bool {
-		a := groups[order[i]]
-		b := groups[order[j]]
-		if a.entityID != b.entityID {
-			return a.entityID < b.entityID
+	slices.SortFunc(order, func(a, b *publicMetricSeriesGroup) int {
+		if c := strings.Compare(a.entityID, b.entityID); c != 0 {
+			return c
 		}
-		return a.tagsKey < b.tagsKey
+		return strings.Compare(a.tagsKey, b.tagsKey)
 	})
 
 	out := make([]publicMetricSeries, 0, len(order))
-	for _, key := range order {
-		group := groups[key]
+	for _, group := range order {
 		item := base
 		item.EntityID = group.entityID
 		item.Tags = group.tags
@@ -539,12 +549,20 @@ func publicMetricTagsKey(tags map[string]string) string {
 	if len(tags) == 0 {
 		return ""
 	}
+	if len(tags) == 1 {
+		for key, value := range tags {
+			return key + "=" + value + "\x00"
+		}
+	}
 	keys := make([]string, 0, len(tags))
-	for key := range tags {
+	size := 0
+	for key, value := range tags {
+		size += len(key) + len(value) + 2
 		keys = append(keys, key)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	var b strings.Builder
+	b.Grow(size)
 	for _, key := range keys {
 		b.WriteString(key)
 		b.WriteByte('=')
@@ -780,19 +798,25 @@ func pingMetricGroupsHaveData(groups map[string][]metric.AggregatePoint) bool {
 
 func publicPingStatsFromAggregateGroups(entityID string, groups publicPingMetricAggregateGroups, taskMap map[string]models.PingTask, taskFilter map[string]bool) []publicPingMetricTaskStats {
 	taskIDs := make(map[string]struct{})
-	for _, group := range []map[string][]metric.AggregatePoint{
-		groups.Avg, groups.Min, groups.Max, groups.Last, groups.P50, groups.P99, groups.StdDev, groups.Loss,
-	} {
+	// Only Avg and Loss contribute to the total required for an output row.
+	for _, group := range []map[string][]metric.AggregatePoint{groups.Avg, groups.Loss} {
+		if len(taskFilter) > 0 && len(taskFilter) < len(group) {
+			for taskID, enabled := range taskFilter {
+				if _, found := group[taskID]; enabled && found {
+					taskIDs[taskID] = struct{}{}
+				}
+			}
+			continue
+		}
 		for taskID := range group {
-			taskIDs[taskID] = struct{}{}
+			if len(taskFilter) == 0 || taskFilter[taskID] {
+				taskIDs[taskID] = struct{}{}
+			}
 		}
 	}
 
 	out := make([]publicPingMetricTaskStats, 0, len(taskIDs))
 	for taskID := range taskIDs {
-		if len(taskFilter) > 0 && !taskFilter[taskID] {
-			continue
-		}
 
 		total := aggregatePointCount(groups.Avg[taskID])
 		if total == 0 {
@@ -949,47 +973,54 @@ func weightedAggregateValue(points []metric.AggregatePoint, skipNegative bool) (
 }
 
 func positiveAggregateMin(points []metric.AggregatePoint) *float64 {
-	var out *float64
-	for _, point := range points {
-		if point.Count <= 0 || point.Value < 0 {
+	best := -1
+	for i := range points {
+		if points[i].Count <= 0 || points[i].Value < 0 {
 			continue
 		}
-		value := point.Value
-		if out == nil || value < *out {
-			out = &value
+		if best < 0 || points[i].Value < points[best].Value {
+			best = i
 		}
 	}
-	return out
+	if best < 0 {
+		return nil
+	}
+	value := points[best].Value
+	return &value
 }
 
 func positiveAggregateMax(points []metric.AggregatePoint) *float64 {
-	var out *float64
-	for _, point := range points {
-		if point.Count <= 0 || point.Value < 0 {
+	best := -1
+	for i := range points {
+		if points[i].Count <= 0 || points[i].Value < 0 {
 			continue
 		}
-		value := point.Value
-		if out == nil || value > *out {
-			out = &value
+		if best < 0 || points[i].Value > points[best].Value {
+			best = i
 		}
 	}
-	return out
+	if best < 0 {
+		return nil
+	}
+	value := points[best].Value
+	return &value
 }
 
 func latestPositiveAggregate(points []metric.AggregatePoint) *float64 {
-	var out *float64
-	var latest time.Time
-	for _, point := range points {
-		if point.Count <= 0 || point.Value < 0 {
+	best := -1
+	for i := range points {
+		if points[i].Count <= 0 || points[i].Value < 0 {
 			continue
 		}
-		if out == nil || point.Bucket.After(latest) {
-			value := point.Value
-			out = &value
-			latest = point.Bucket
+		if best < 0 || points[i].Bucket.After(points[best].Bucket) {
+			best = i
 		}
 	}
-	return out
+	if best < 0 {
+		return nil
+	}
+	value := points[best].Value
+	return &value
 }
 
 func firstNonEmpty(values ...string) string {
@@ -1002,13 +1033,14 @@ func firstNonEmpty(values ...string) string {
 }
 
 func normalizeMetricAggregation(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
+	raw = strings.ToLower(strings.TrimSpace(raw))
+	switch raw {
 	case "average", "mean":
 		return string(metric.AggAvg)
 	case "std_dev", "stddev_pop", "std_dev_pop":
 		return string(metric.AggStdDev)
 	default:
-		return strings.ToLower(strings.TrimSpace(raw))
+		return raw
 	}
 }
 

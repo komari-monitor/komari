@@ -17,7 +17,6 @@ var backupWhitelist = []string{
 	"theme/",
 	"plugin/",
 	"plugin-data/",
-	"metrics.db",
 }
 
 // copyWhitelistedFiles 将白名单中存在的文件/目录复制到临时目录。

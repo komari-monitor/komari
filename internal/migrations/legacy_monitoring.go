@@ -1,5 +1,13 @@
 package migrations
 
+// Function index: L90 LegacyMonitoringMigrationRequired L102 InspectLegacyMonitoring
+// L179 MigrateLegacyMonitoring L190 CompleteLegacyMonitoringMigration L205 runLegacyMonitoringMigration
+// L233 migrateLegacyMonitoringTables L277 migrateLegacyRecordTables L323 migrateLegacyGPURecordTable
+// L352 migrateLegacyPingRecordTable L381 migrateLegacyStream L424 legacyRecordProjection L454 Add L491 Flush
+// L520 legacyP95 L538 legacyPointPartition L546 cloneLegacyTags L557 estimateLegacyHourlyP95Points
+// L606 minLegacyBuckets L613 recordToPoints L635 gpuRecordToPoints L649 pingRecordToPoints
+// L674 dropLegacyMonitoringTables
+
 import (
 	"context"
 	"database/sql"
@@ -7,13 +15,13 @@ import (
 	"fmt"
 	logger "github.com/komari-monitor/komari/utils/log"
 	"math"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/komari-monitor/komari/internal/metricstore"
 	"github.com/komari-monitor/komari/database/models"
 	appconfig "github.com/komari-monitor/komari/internal/config"
+	"github.com/komari-monitor/komari/internal/metricstore"
 	"github.com/komari-monitor/komari/pkg/metric"
 	"gorm.io/gorm"
 )
@@ -488,7 +496,7 @@ func (a *legacyHourlyP95Aggregator) Flush(ctx context.Context) (int64, error) {
 	for name := range a.groups {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	points := make([]metric.Point, 0, len(names))
 	for _, name := range names {
 		group := a.groups[name]
@@ -513,7 +521,7 @@ func legacyP95(values []float64) float64 {
 	if len(values) == 0 {
 		return 0
 	}
-	sort.Float64s(values)
+	slices.Sort(values)
 	if len(values) == 1 {
 		return values[0]
 	}

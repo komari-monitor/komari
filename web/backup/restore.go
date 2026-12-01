@@ -82,29 +82,7 @@ func (l *RestoreLock) SaveUploadedBackup(file io.Reader, filename string) error 
 	}
 
 	finalPath := filepath.Join(".", "data", "backup.zip")
-	if err := os.Remove(finalPath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove previous backup: %w", err)
-	}
-	if err := os.Rename(tempPath, finalPath); err == nil {
-		return nil
-	}
-	in, err := os.Open(tempPath)
-	if err != nil {
-		return fmt.Errorf("prepare backup file: %w", err)
-	}
-	defer in.Close()
-	out, err := os.Create(finalPath)
-	if err != nil {
-		return fmt.Errorf("create backup file: %w", err)
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return fmt.Errorf("write backup file: %w", err)
-	}
-	if err := out.Close(); err != nil {
-		return fmt.Errorf("close backup file: %w", err)
-	}
-	return nil
+	return os.Rename(tempPath, finalPath)
 }
 
 // ValidateArchive checks the backup marker and bounds archive expansion before

@@ -1,10 +1,15 @@
 package jsonrpc
 
+// Function index: L69 init L101 adminDBQuery L114 adminDBExec L163 adminDBTables
+//   L180 parseDatabaseQueryParams L203 parseDatabaseTarget L214 queryDatabase L238 executeDatabase
+//   L254 listDatabaseTables L296 openDatabaseRows L312 collectDatabaseRows L343 normalizeDatabaseValue
+//   L354 tableListSQL
+
 import (
 	"context"
 	"database/sql"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -284,7 +289,7 @@ func listDatabaseTables(ctx context.Context, target string) (databaseTablesRespo
 	if err := rows.Err(); err != nil {
 		return databaseTablesResponse{}, err
 	}
-	sort.Strings(tables)
+	slices.Sort(tables)
 	return databaseTablesResponse{Database: target, Driver: string(actualDriver), Tables: tables}, nil
 }
 

@@ -3,6 +3,7 @@ package public
 import (
 	"archive/tar"
 	"bytes"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
@@ -16,12 +17,38 @@ import (
 var defaultDistCacheDir = "./cache/dist"
 
 func PrepareDefaultDist() error {
-	targetDir, err := filepath.Abs(defaultDistCacheDir)
+	root, err := filepath.Abs("./cache/dist")
 	if err != nil {
 		return fmt.Errorf("resolve embedded dist cache: %w", err)
 	}
-	if err := extractDistArchive(embeddedDistArchive, targetDir); err != nil {
+	targetDir := filepath.Join(root, fmt.Sprintf("%x", sha256.Sum256(embeddedDistArchive)))
+	if stat, err := os.Stat(filepath.Join(targetDir, IndexFile)); err == nil && stat.Mode().IsRegular() {
+		defaultDistCacheDir = targetDir
+		return nil
+	}
+	if err = os.MkdirAll(root, 0755); err != nil {
 		return err
+	}
+	stage, err := os.MkdirTemp(root, ".extract-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	if err := extractDistArchive(embeddedDistArchive, stage); err != nil {
+		return err
+	}
+	if err := os.Rename(stage, targetDir); err != nil {
+		if stat, checkErr := os.Stat(filepath.Join(targetDir, IndexFile)); checkErr != nil || !stat.Mode().IsRegular() {
+			// Windows cannot replace a nonempty cache directory with a rename.
+			stale := stage + ".stale"
+			if moveErr := os.Rename(targetDir, stale); moveErr != nil {
+				return fmt.Errorf("replace incomplete cache: %w", moveErr)
+			}
+			defer os.RemoveAll(stale)
+			if err := os.Rename(stage, targetDir); err != nil {
+				return err
+			}
+		}
 	}
 	defaultDistCacheDir = targetDir
 	return nil

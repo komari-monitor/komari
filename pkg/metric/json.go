@@ -1,5 +1,7 @@
 package metric
 
+// Function index: L15 encodeMap L29 decodeMap L45 decodeMapString L52 decodeMapBytes L80 tagsFingerprint
+
 import (
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,8 +13,8 @@ import (
 //
 // encodeMap 将字符串 map 编码为 JSON 字符串，nil 会按空对象处理。
 func encodeMap(m map[string]string) (string, error) {
-	if m == nil {
-		m = map[string]string{}
+	if len(m) == 0 {
+		return emptyTagsJSON, nil
 	}
 	b, err := json.Marshal(m)
 	if err != nil {
@@ -31,7 +33,7 @@ func decodeMap(v any) (map[string]string, error) {
 	case string:
 		return decodeMapString(x)
 	case []byte:
-		return decodeMapString(string(x))
+		return decodeMapBytes(x)
 	default:
 		return nil, fmt.Errorf("unsupported json value type %T", v)
 	}
@@ -41,27 +43,24 @@ func decodeMap(v any) (map[string]string, error) {
 //
 // decodeMapString 将 JSON 字符串解码为字符串 map。
 func decodeMapString(s string) (map[string]string, error) {
-	if s == "" {
+	if s == "" || s == emptyTagsJSON || s == "null" {
+		return map[string]string{}, nil
+	}
+	return decodeMapBytes([]byte(s))
+}
+
+func decodeMapBytes(data []byte) (map[string]string, error) {
+	if len(data) == 0 || string(data) == emptyTagsJSON || string(data) == "null" {
 		return map[string]string{}, nil
 	}
 	var out map[string]string
-	if err := json.Unmarshal([]byte(s), &out); err != nil {
+	if err := json.Unmarshal(data, &out); err != nil {
 		return nil, err
 	}
 	if out == nil {
 		out = map[string]string{}
 	}
 	return out, nil
-}
-
-// canonicalTags returns a deterministic JSON encoding of a tag map. encodeMap
-// already relies on encoding/json, which sorts map keys, so equal tag maps
-// always produce identical bytes — the property tagsFingerprint depends on.
-//
-// canonicalTags 返回标签 map 的确定性 JSON 编码；相同标签集合总会得到
-// 相同字节序列，tagsFingerprint 依赖这个性质。
-func canonicalTags(m map[string]string) (string, error) {
-	return encodeMap(m)
 }
 
 // tagsFingerprint returns a stable hex fingerprint of a tag set, used as the
@@ -82,10 +81,10 @@ func tagsFingerprint(m map[string]string) (hash string, canonical string, err er
 	if len(m) == 0 {
 		return emptyTagsHash, emptyTagsJSON, nil
 	}
-	canonical, err = canonicalTags(m)
+	encoded, err := json.Marshal(m)
 	if err != nil {
 		return "", "", err
 	}
-	sum := sha256.Sum256([]byte(canonical))
-	return hex.EncodeToString(sum[:]), canonical, nil
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:]), string(encoded), nil
 }

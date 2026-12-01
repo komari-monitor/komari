@@ -1,8 +1,10 @@
 package agent
 
+// 功能索引：
+//   L19 SwitchAgentVersion  切換 agent 版本（離線快速失敗走 IsAgentOnline）
+
 import (
 	"errors"
-	"slices"
 	"strings"
 
 	v2 "github.com/komari-monitor/komari/protocol/v2"
@@ -20,7 +22,7 @@ func SwitchAgentVersion(uuid, version string) error {
 	if uuid == "" || version == "" {
 		return ErrSwitchVersionInvalidParams
 	}
-	if !slices.Contains(GetAllOnlineUUIDs(), uuid) {
+	if !IsAgentOnline(uuid) {
 		return ErrSwitchVersionOffline
 	}
 	if !IsV2Client(uuid) {

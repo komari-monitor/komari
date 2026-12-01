@@ -1,9 +1,12 @@
 package agent
 
+// 功能索引：
+//   L30 GetStartupConfig       向在線 agent 取啟動設定（離線快速失敗走 IsAgentOnline）
+//   L72 ResolveStartupConfig   將回應綁定至已驗證的 agent
+
 import (
 	"context"
 	"errors"
-	"slices"
 	"sync"
 	"time"
 
@@ -30,7 +33,7 @@ func GetStartupConfig(ctx context.Context, uuid string) (map[string]any, error) 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if !slices.Contains(GetAllOnlineUUIDs(), uuid) {
+	if !IsAgentOnline(uuid) {
 		return nil, ErrStartupConfigOffline
 	}
 	requestID := newV2EventID()

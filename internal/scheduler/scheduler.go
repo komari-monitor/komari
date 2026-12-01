@@ -41,25 +41,31 @@ type cronSchedule struct {
 
 func (s cronSchedule) Next(t time.Time) time.Time {
 	next := t.UTC().Truncate(time.Second).Add(time.Second)
-	limit := next.Add(366 * 24 * time.Hour)
+	limit := next.AddDate(400, 0, 0) // Gregorian dates and weekdays repeat every 400 years.
 	for next.Before(limit) {
-		if s.match(next) {
-			return next
+		local := next.In(time.Local)
+		_, month := s.months[int(local.Month())]
+		_, day := s.dom[local.Day()]
+		_, weekday := s.dow[int(local.Weekday())]
+		if !month || !day || !weekday {
+			midnight := time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, time.Local)
+			if midnight.After(next) {
+				next = midnight
+				continue
+			}
+		}
+		_, hour := s.hours[local.Hour()]
+		_, minute := s.minutes[local.Minute()]
+		if !month || !day || !weekday || !hour || !minute {
+			next = next.Add(time.Duration(60-local.Second()) * time.Second)
+			continue
+		}
+		if _, ok := s.seconds[local.Second()]; ok {
+			return next.UTC()
 		}
 		next = next.Add(time.Second)
 	}
 	return time.Time{}
-}
-
-func (s cronSchedule) match(t time.Time) bool {
-	t = t.In(time.Local)
-	_, okSecond := s.seconds[t.Second()]
-	_, okMinute := s.minutes[t.Minute()]
-	_, okHour := s.hours[t.Hour()]
-	_, okDay := s.dom[t.Day()]
-	_, okMonth := s.months[int(t.Month())]
-	_, okWeek := s.dow[int(t.Weekday())]
-	return okSecond && okMinute && okHour && okDay && okMonth && okWeek
 }
 
 type Manager struct {

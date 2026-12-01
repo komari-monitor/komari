@@ -1,10 +1,17 @@
 package metric
 
+// Function index: L46 addMinuteParents L72 addCoarseChildren L115 flushClosedCoarseRollups
+// L121 flushClosedCoarseRollupsUnderView L154 filterClosedCoarseRollups L177 takeClosedCoarseRollups
+// L228 coarseCloseAt L234 noteCoarseCloseLocked L240 restoreClosedCoarseRollups
+// L255 persistClosedCoarseRollups L308 upsertClosedCoarseBucketsTx L355 FlushCoarse
+// L366 metricRollupPolicyTx L378 metricRollupPolicy L395 deleteCoarseRollups
+// L399 deleteCoarseRollupsMatching
+
 import (
 	"context"
 	"database/sql"
 	"math"
-	"sort"
+	"slices"
 	"time"
 )
 
@@ -271,7 +278,7 @@ func (s *Store) persistClosedCoarseRollups(ctx context.Context, closed []closedC
 	for name := range byMetric {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	written := 0
 	for _, name := range names {
 		cache := newRollupDictionaryCache()
@@ -279,7 +286,7 @@ func (s *Store) persistClosedCoarseRollups(ctx context.Context, closed []closedC
 		for interval := range byMetric[name] {
 			intervals = append(intervals, interval)
 		}
-		sort.Slice(intervals, func(i, j int) bool { return intervals[i] < intervals[j] })
+		slices.Sort(intervals)
 		for _, interval := range intervals {
 			n, err := s.upsertClosedCoarseBucketsTx(ctx, name, interval, byMetric[name][interval], cache, tx)
 			if err != nil {

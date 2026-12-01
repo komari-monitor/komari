@@ -1,9 +1,14 @@
 package metric
 
+// Function index: L44 newRollupDictionaryCache L52 seriesID L64 labelID L75 resolutionID
+// L87 insertIgnoreSQL L103 internSeriesTx L128 internLabelsTx L146 internResolutionTx L162 joinSQL
+// L166 normalizedRollupUpsertSuffix L177 upsertNormalizedRollupRowsTx L203 upsertRollupWithDictionaryTx
+
 import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -31,21 +36,21 @@ type normalizedRollupRow struct {
 // dictionary lookups across buckets and tiers without retaining every series
 // id for the lifetime of the Store.
 type rollupDictionaryCache struct {
-	series      map[string]int64
+	series      map[rawSeriesKey]int64
 	labels      map[string]int64
 	resolutions map[int64]int64
 }
 
 func newRollupDictionaryCache() *rollupDictionaryCache {
 	return &rollupDictionaryCache{
-		series:      make(map[string]int64),
+		series:      make(map[rawSeriesKey]int64),
 		labels:      make(map[string]int64),
 		resolutions: make(map[int64]int64),
 	}
 }
 
 func (c *rollupDictionaryCache) seriesID(ctx context.Context, s *Store, tx *sql.Tx, metricName string, key rollupKey, tagsJSON string) (int64, error) {
-	cacheKey := metricName + "\x00" + key.entityID + "\x00" + key.tagsHash
+	cacheKey := rawSeriesKey{metricName: metricName, entityID: key.entityID, tagsHash: key.tagsHash}
 	if id, ok := c.series[cacheKey]; ok {
 		return id, nil
 	}
@@ -80,14 +85,16 @@ func (c *rollupDictionaryCache) resolutionID(ctx context.Context, s *Store, tx *
 }
 
 func (s *Store) insertIgnoreSQL(table, columns, values string) string {
+	prefix := "INSERT OR IGNORE INTO "
+	suffix := ""
 	switch s.cfg.Driver {
 	case DriverMySQL:
-		return fmt.Sprintf("INSERT IGNORE INTO %s %s VALUES %s", table, columns, values)
+		prefix = "INSERT IGNORE INTO "
 	case DriverPostgreSQL:
-		return fmt.Sprintf("INSERT INTO %s %s VALUES %s ON CONFLICT DO NOTHING", table, columns, values)
-	default:
-		return fmt.Sprintf("INSERT OR IGNORE INTO %s %s VALUES %s", table, columns, values)
+		prefix = "INSERT INTO "
+		suffix = " ON CONFLICT DO NOTHING"
 	}
+	return prefix + table + " " + columns + " VALUES " + values + suffix
 }
 
 // internSeriesTx stores the immutable name/entity/tag tuple once. Labels are
@@ -153,14 +160,7 @@ func (s *Store) internResolutionTx(ctx context.Context, interval time.Duration, 
 }
 
 func joinSQL(parts []string) string {
-	if len(parts) == 0 {
-		return ""
-	}
-	out := parts[0]
-	for _, part := range parts[1:] {
-		out += ", " + part
-	}
-	return out
+	return strings.Join(parts, ", ")
 }
 
 func (s *Store) normalizedRollupUpsertSuffix() string {
