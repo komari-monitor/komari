@@ -1,7 +1,11 @@
 package utils
 
+// Function index: L11 DataMasking L112 allMasked L121 normalizedMaskInput L129 maskDistance
+
 import (
+	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 func DataMasking(str string, private []string) string {
@@ -35,6 +39,12 @@ func DataMasking(str string, private []string) string {
 	for _, w := range words {
 		wRunes := []rune(w)
 		wl := len(wRunes)
+		if wl > n {
+			continue
+		}
+		if wl >= 5 && len(row) < wl+1 {
+			row = make([]int, wl+1)
+		}
 
 		// 滑动窗口大小采用敏感词长度
 		for i := 0; i <= n-wl; i++ {
@@ -107,16 +117,18 @@ func levenshtein(a, b []rune) int {
 	for j := 0; j <= lb; j++ {
 		prev[j] = j
 	}
-	for i := 1; i <= la; i++ {
-		curr[0] = i
-		for j := 1; j <= lb; j++ {
+	for i, x := range a {
+		diagonal := row[0]
+		row[0] = i + 1
+		for j, y := range b {
 			cost := 0
-			if a[i-1] != b[j-1] {
+			if x != y {
 				cost = 1
 			}
-			curr[j] = min(prev[j]+1, curr[j-1]+1, prev[j-1]+cost)
+			above := row[j+1]
+			row[j+1] = min(above+1, row[j]+1, diagonal+cost)
+			diagonal = above
 		}
-		prev, curr = curr, prev
 	}
-	return prev[lb]
+	return row[len(b)]
 }
