@@ -2,7 +2,6 @@ package agent
 
 import (
 	"maps"
-	"sort"
 	"sync"
 	"time"
 
@@ -36,6 +35,12 @@ func SetConnectedClients(uuid string, conn *connection.SafeConn) {
 	mu.Lock()
 	defer mu.Unlock()
 	connectedClients[uuid] = conn
+}
+
+func GetConnectedClient(uuid string) *connection.SafeConn {
+	mu.RLock()
+	defer mu.RUnlock()
+	return connectedClients[uuid]
 }
 
 func MarkV2Client(uuid string) {
@@ -103,19 +108,17 @@ func SetPresence(uuid string, connectionID int64, present bool) {
 func GetAllOnlineUUIDs() []string {
 	mu.RLock()
 	defer mu.RUnlock()
-	set := make(map[string]struct{})
-	for k := range connectedClients {
-		set[k] = struct{}{}
-	}
 	now := time.Now()
+	res := make([]string, 0, len(connectedClients)+len(presenceOnly))
+	for k := range connectedClients {
+		res = append(res, k)
+	}
 	for k, v := range presenceOnly {
 		if v.expire.After(now) {
-			set[k] = struct{}{}
+			if _, dup := connectedClients[k]; !dup {
+				res = append(res, k)
+			}
 		}
-	}
-	res := make([]string, 0, len(set))
-	for k := range set {
-		res = append(res, k)
 	}
 	return res
 }
@@ -124,7 +127,7 @@ func GetLatestReport() map[string]*v2.Report {
 	defer mu.RUnlock()
 	reportCopy := make(map[string]*v2.Report)
 	for k, v := range latestReport {
-		item := *v
+		item := v
 		reportCopy[k] = &item
 	}
 	return reportCopy
@@ -148,40 +151,31 @@ func RecordReport(report v2.Report) {
 		latestReport[report.UUID] = &item
 	}
 	cutoff := time.Now().UTC().Add(-recentReportRetention)
-	reports := reportsAfter(recentReports[report.UUID], cutoff)
 	if report.UpdatedAt.Before(cutoff) {
-		recentReports[report.UUID] = reports
 		return
 	}
-	insertAt := sort.Search(len(reports), func(i int) bool {
-		return reports[i].UpdatedAt.After(report.UpdatedAt)
-	})
-	reports = append(reports, v2.Report{})
-	copy(reports[insertAt+1:], reports[insertAt:])
-	reports[insertAt] = report
-	recentReports[report.UUID] = reports
+	window := recentReports[report.UUID]
+	if window == nil {
+		window = &recentWindow{}
+		recentReports[report.UUID] = window
+	}
+	window.trimBefore(cutoff)
+	window.insert(report)
 }
 
 func GetRecentReports(uuid string) []v2.Report {
 	mu.Lock()
 	defer mu.Unlock()
-	reports := reportsAfter(recentReports[uuid], time.Now().UTC().Add(-recentReportRetention))
-	if len(reports) == 0 {
+	window := recentReports[uuid]
+	if window == nil {
+		return []v2.Report{}
+	}
+	window.trimBefore(time.Now().UTC().Add(-recentReportRetention))
+	if window.len == 0 {
 		delete(recentReports, uuid)
 		return []v2.Report{}
 	}
-	recentReports[uuid] = reports
-	return append([]v2.Report(nil), reports...)
-}
-
-func reportsAfter(reports []v2.Report, cutoff time.Time) []v2.Report {
-	first := 0
-	for first < len(reports) && reports[first].UpdatedAt.Before(cutoff) {
-		first++
-	}
-	out := make([]v2.Report, len(reports)-first)
-	copy(out, reports[first:])
-	return out
+	return window.snapshot()
 }
 
 func DeleteLatestReport(uuid string) {
