@@ -160,7 +160,7 @@ func SamplePingRecordsByTask(recs []models.PingRecord, maxCount int) []models.Pi
 			out = append(out, recs[i])
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Time.Before(out[j].Time) })
+	sortPingRecordsByTime(out)
 	return out
 }
 
