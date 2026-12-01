@@ -51,9 +51,16 @@ func DataMasking(str string, private []string) string {
 			if allMasked(toMask[i : i+wl]) { // 已全被标记则跳过
 				continue
 			}
-			sub := string(runes[i : i+wl])
-			sim := similarity(sub, w)
-			if sim >= threshold {
+			window := runes[i : i+wl]
+			match := slices.Equal(window, wRunes)
+			// For lengths below five, one edit already puts similarity below 0.8.
+			if !match && wl >= 5 {
+				match = 1-float64(maskDistance(window, wRunes, row))/float64(wl) >= threshold
+			}
+			if match {
+				if toMask == nil {
+					toMask = make([]bool, n)
+				}
 				for k := 0; k < wl; k++ {
 					toMask[i+k] = true
 				}
@@ -97,25 +104,18 @@ func allMasked(bools []bool) bool {
 	return true
 }
 
-// similarity 返回两个字符串的相似度 (0~1)，基于 Levenshtein 距离
-func similarity(a, b string) float64 {
-	if a == b {
-		return 1
+func normalizedMaskInput(s string) string {
+	if utf8.ValidString(s) {
+		return s
 	}
-	ar := []rune(a)
-	br := []rune(b)
-	dist := levenshtein(ar, br)
-	return 1 - float64(dist)/float64(max(len(ar), len(br)))
+	return string([]rune(s))
 }
 
-// levenshtein 计算两个 rune slice 的编辑距离
-func levenshtein(a, b []rune) int {
-	la, lb := len(a), len(b)
-	// 使用滚动数组降低空间复杂度
-	prev := make([]int, lb+1)
-	curr := make([]int, lb+1)
-	for j := 0; j <= lb; j++ {
-		prev[j] = j
+// maskDistance reuses one row across windows of the same length.
+func maskDistance(a, b []rune, row []int) int {
+	row = row[:len(b)+1]
+	for j := range row {
+		row[j] = j
 	}
 	for i, x := range a {
 		diagonal := row[0]
