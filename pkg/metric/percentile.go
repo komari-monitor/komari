@@ -1,5 +1,7 @@
 package metric
 
+// Function index: L26 Pxx L50 parsePercentile L76 isPercentile L86 percentileFractionString
+
 import (
 	"strconv"
 	"strings"
@@ -35,6 +37,14 @@ func Pxx(p float64) Aggregation {
 // 例如 "p99.9" -> 0.999。越界百分比（<=0 或 >=100）会被拒绝，以便校验逻辑
 // 能拒绝它们。
 func parsePercentile(agg Aggregation) (float64, bool) {
+	switch agg {
+	case AggP50:
+		return 0.50, true
+	case AggP95:
+		return 0.95, true
+	case AggP99:
+		return 0.99, true
+	}
 	s := string(agg)
 	if len(s) < 2 || (s[0] != 'p' && s[0] != 'P') {
 		return 0, false
@@ -43,7 +53,7 @@ func parsePercentile(agg Aggregation) (float64, bool) {
 	if err != nil {
 		return 0, false
 	}
-	if pct <= 0 || pct >= 100 {
+	if !(pct > 0 && pct < 100) {
 		return 0, false
 	}
 	return pct / 100, true
@@ -63,6 +73,14 @@ func isPercentile(agg Aggregation) bool {
 // percentileFractionString 把百分位聚合转换为 SQL percentile_cont 需要的
 // 小数字符串，并去掉尾随零以保持 SQL 文本稳定。
 func percentileFractionString(agg Aggregation) (string, bool) {
+	switch agg {
+	case AggP50:
+		return "0.5", true
+	case AggP95:
+		return "0.95", true
+	case AggP99:
+		return "0.99", true
+	}
 	f, ok := parsePercentile(agg)
 	if !ok {
 		return "", false
