@@ -19,3 +19,11 @@
 - [x] 只 stage 歸屬檔案；多輪共用檔案以 hunk 近似歸屬，無法切分者歸較早輪。
 - [x] 無可分離變更的輪次以空白提交保留記錄並註明。
 - [x] 完成後 `git diff HEAD` 空；`git status --short` 僅剩範圍外的 `thoughts/ledgers/CONTINUITY_ses_dd30.md`。
+
+## PR 開立決策與驗收標準（2026-12-01）
+
+- 目標：對 `komari-monitor/komari` 的 `main` 開立 PR，來源為 fork `s12ryt/komari` 的分支 `perf/autonomous-iteration-r1-r90`。
+- 範圍：全部 91 筆提交（`fix: 12/01 本機修復 20 項稽核問題` + `perf(R1)`…`perf(R90)`），加上本決策紀錄的 docs 提交。
+- `agent/` 目錄：一併包含，並在 PR 內文標註為 AI 模型工作結晶之一（可留可不留）。
+- 協作標註：只在 PR 內文寫明「由 GLM-5.4 與 GPT-6.2-astra 共同協作」；標題不加標註，不加 Co-authored-by trailer。
+- 驗收：PR 建立成功並取得 URL；內文含上述標註；推送分支提交數與本地一致；不 force push、不 amend；作者不是 sisyphus。
