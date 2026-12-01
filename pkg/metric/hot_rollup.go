@@ -1,8 +1,15 @@
 package metric
 
+// Function index: L33 writePreparedHotRollups L80 rebuildHotRollupsLocked L125 flushClosedHotRollups
+// L131 flushClosedHotRollupsUnderView L144 flushAllHotRollups L166 takeClosedHotRollups
+// L190 noteHotBucketLocked L196 restoreHotRollups L223 persistHotRollups L284 hotRollupRows
+// L319 deleteHotRollups
+
 import (
+	"cmp"
 	"context"
 	"math"
+	"slices"
 	"sort"
 	"time"
 )
@@ -237,7 +244,7 @@ func (s *Store) persistHotRollups(ctx context.Context, closed []hotRollup, now t
 	for name := range byMetric {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -302,7 +309,7 @@ func (s *Store) hotRollupRows(metricName, entityID string, tags map[string]strin
 		}
 		out = append(out, storedRollup{entityID: key.entityID, bucket: key.bucket, bucketData: bucket.clone(needDigest)})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].bucket < out[j].bucket })
+	slices.SortFunc(out, func(a, b storedRollup) int { return cmp.Compare(a.bucket, b.bucket) })
 	return out, nil
 }
 

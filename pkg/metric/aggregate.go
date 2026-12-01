@@ -1,9 +1,10 @@
 package metric
 
 import (
+	"cmp"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"time"
 )
 
@@ -32,8 +33,7 @@ func AggregatePoints(points []Point, query AggregateQuery) ([]AggregatePoint, er
 	points = sortedPoints(points)
 	groups := make(map[aggregateGroupKey][]Point)
 	seriesTags := make(map[aggregateSeriesKey]map[string]string)
-	for _, point := range points {
-		point = point.normalized()
+	for i, point := range points {
 		if point.MetricName == "" {
 			point.MetricName = query.MetricName
 		}
@@ -51,7 +51,15 @@ func AggregatePoints(points []Point, query AggregateQuery) ([]AggregatePoint, er
 			tagsHash:   tagsHash,
 		}
 		key := aggregateGroupKey{aggregateSeriesKey: series, bucket: bucket}
-		groups[key] = append(groups[key], point)
+		group := groups[key]
+		utc := point.Timestamp.UTC()
+		if group == nil && point.Timestamp == utc {
+			// Limit capacity so subsequent appends cannot overwrite the caller's samples.
+			groups[key] = points[i : i+1 : i+1]
+		} else {
+			point.Timestamp = utc
+			groups[key] = append(group, point)
+		}
 		if _, ok := seriesTags[series]; !ok {
 			seriesTags[series] = cloneStringMap(point.Tags)
 		}
@@ -83,17 +91,17 @@ func AggregatePoints(points []Point, query AggregateQuery) ([]AggregatePoint, er
 }
 
 func sortAggregateGroupKeys(keys []aggregateGroupKey) {
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].bucket != keys[j].bucket {
-			return keys[i].bucket < keys[j].bucket
+	slices.SortFunc(keys, func(a, b aggregateGroupKey) int {
+		if c := cmp.Compare(a.bucket, b.bucket); c != 0 {
+			return c
 		}
-		if keys[i].metricName != keys[j].metricName {
-			return keys[i].metricName < keys[j].metricName
+		if c := cmp.Compare(a.metricName, b.metricName); c != 0 {
+			return c
 		}
-		if keys[i].entityID != keys[j].entityID {
-			return keys[i].entityID < keys[j].entityID
+		if c := cmp.Compare(a.entityID, b.entityID); c != 0 {
+			return c
 		}
-		return keys[i].tagsHash < keys[j].tagsHash
+		return cmp.Compare(a.tagsHash, b.tagsHash)
 	})
 }
 
@@ -130,8 +138,8 @@ func CalculateStats(points []Point) (Stats, error) {
 	rate, _ := aggregateValue(points, AggRate)
 
 	var variance float64
-	for _, p := range points {
-		diff := p.Value - avg
+	for i := range points {
+		diff := points[i].Value - avg
 		variance += diff * diff
 	}
 

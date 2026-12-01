@@ -1,13 +1,14 @@
 package metric
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -1116,7 +1117,7 @@ func (s *Store) EntityIDs(ctx context.Context, query Query) ([]string, error) {
 	for entityID := range seen {
 		out = append(out, entityID)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out, nil
 }
 
@@ -1262,7 +1263,7 @@ func (s *Store) Stats(ctx context.Context, query Query) (Stats, error) {
 		return result
 	}
 	representatives := representativePoints(query.MetricName, rows)
-	sort.Slice(representatives, func(i, j int) bool { return representatives[i].Timestamp.Before(representatives[j].Timestamp) })
+	slices.SortFunc(representatives, func(a, b Point) int { return a.Timestamp.Compare(b.Timestamp) })
 	return Stats{
 		Count: int(bucket.count), Min: bucket.min, Max: bucket.max,
 		Avg: value(AggAvg), Sum: bucket.sum,
@@ -1388,14 +1389,17 @@ func (s *Store) CleanupExpired(ctx context.Context, now time.Time) (int64, error
 	for key := range groups {
 		keys = append(keys, key)
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].interval != keys[j].interval {
-			return keys[i].interval < keys[j].interval
+	slices.SortFunc(keys, func(a, b cleanupGroupKey) int {
+		if c := cmp.Compare(a.interval, b.interval); c != 0 {
+			return c
 		}
-		if keys[i].all != keys[j].all {
-			return keys[i].all
+		if a.all != b.all {
+			if a.all {
+				return -1
+			}
+			return 1
 		}
-		return keys[i].beforeMilli < keys[j].beforeMilli
+		return cmp.Compare(a.beforeMilli, b.beforeMilli)
 	})
 	for _, key := range keys {
 		deleted, err := s.deleteRollupGroupTx(ctx, groups[key], key.interval, key.beforeMilli, key.all, tx)
@@ -1475,7 +1479,7 @@ func sortedKeys(m map[string]string) []string {
 	for k := range m {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	return keys
 }
 
@@ -1512,9 +1516,7 @@ func sortedPoints(points []Point) []Point {
 	}
 	out := make([]Point, len(points))
 	copy(out, points)
-	sort.SliceStable(out, func(i, j int) bool {
-		return out[i].Timestamp.Before(out[j].Timestamp)
-	})
+	slices.SortStableFunc(out, func(a, b Point) int { return a.Timestamp.Compare(b.Timestamp) })
 	return out
 }
 
