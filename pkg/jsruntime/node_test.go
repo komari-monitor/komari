@@ -940,3 +940,51 @@ func TestNodeChildProcessHelper(t *testing.T) {
 		os.Exit(2)
 	}
 }
+
+func TestNodeWriteFileModeWithEncodingAndOptions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file mode bits are not enforced on Windows")
+	}
+	baseDir := t.TempDir()
+	rt, err := New(`
+		async function verify() {
+			const fs = require("node:fs");
+			fs.writeFileSync("sync-utf8.txt", "a", "utf8");
+			fs.appendFileSync("append-utf8.txt", "b", "utf8");
+			await fs.promises.writeFile("async-utf8.txt", "c", "utf8");
+			await fs.promises.appendFile("async-append-utf8.txt", "d", "utf8");
+			fs.writeFileSync("explicit-num.txt", "e", { encoding: "utf8", mode: 0o600 });
+			fs.writeFileSync("explicit-octal.txt", "f", { mode: "0600" });
+			fs.writeFileSync("invalid-mode.txt", "g", { mode: "invalid" });
+			return true;
+		}
+	`, Options{NodeJS: true, BaseDir: baseDir, Console: io.Discard, Timeout: 3 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	if err := rt.Call("verify"); err != nil {
+		t.Fatalf("verify failed: %v", err)
+	}
+
+	for _, name := range []string{"sync-utf8.txt", "append-utf8.txt", "async-utf8.txt", "async-append-utf8.txt", "invalid-mode.txt"} {
+		info, err := os.Stat(filepath.Join(baseDir, name))
+		if err != nil {
+			t.Fatalf("stat %s: %v", name, err)
+		}
+		perm := info.Mode().Perm()
+		if perm&0o600 != 0o600 {
+			t.Fatalf("%s created with unreadable mode %04o", name, perm)
+		}
+	}
+	for _, name := range []string{"explicit-num.txt", "explicit-octal.txt"} {
+		info, err := os.Stat(filepath.Join(baseDir, name))
+		if err != nil {
+			t.Fatalf("stat %s: %v", name, err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("%s mode = %04o, want 0600", name, perm)
+		}
+	}
+}

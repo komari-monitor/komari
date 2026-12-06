@@ -13,9 +13,11 @@ import (
 	"github.com/komari-monitor/komari/pkg/jsruntime/require"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -260,7 +262,7 @@ func (m *Module) Load(vm *moejs.Runtime, module *engine.Object) {
 			panic(native.GoError(vm, err))
 		}
 		data := buffer.Bytes(vm, moejs.Arg(args, 1))
-		if err := m.nodeWriteFile(path, data, fsMode(vm, moejs.Arg(args, 2), 0o666)); err != nil {
+		if err := m.nodeWriteFile(path, data, fsWriteFileMode(vm, moejs.Arg(args, 2), 0o666)); err != nil {
 			panic(native.GoError(vm, err))
 		}
 		return native.From(vm, moejs.Undefined()), nil
@@ -270,7 +272,7 @@ func (m *Module) Load(vm *moejs.Runtime, module *engine.Object) {
 		if err != nil {
 			panic(native.GoError(vm, err))
 		}
-		file, err := m.nodeOpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, fsMode(vm, moejs.Arg(args, 2), 0o666))
+		file, err := m.nodeOpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, fsWriteFileMode(vm, moejs.Arg(args, 2), 0o666))
 		if err == nil {
 			_, writeErr := file.Write(buffer.Bytes(vm, moejs.Arg(args, 1)))
 			err = errors.Join(writeErr, file.Close())
@@ -709,6 +711,18 @@ func encodeFSData(vm *moejs.Runtime, data []byte, encoding string) moejs.Value {
 	}
 	return native.From(vm, buffer.EncodeBytes(vm, data, native.From(vm, encoding)))
 }
+// fsWriteFileMode resolves the file creation mode for writeFile/appendFile.
+// Under Node.js semantics, a string third argument specifies the text encoding
+// (e.g. "utf8"), never the file mode.
+func fsWriteFileMode(vm *moejs.Runtime, value moejs.Value, fallback os.FileMode) os.FileMode {
+	if native.IsNil(value) || value.IsUndefined() || value.IsNull() {
+		return fallback
+	}
+	if _, ok := native.Export(vm, value).(string); ok {
+		return fallback
+	}
+	return fsMode(vm, value, fallback)
+}
 func fsMode(vm *moejs.Runtime, value moejs.Value, fallback os.FileMode) os.FileMode {
 	if native.IsNil(value) || value.IsUndefined() || value.IsNull() {
 		return fallback
@@ -721,12 +735,17 @@ func fsMode(vm *moejs.Runtime, value moejs.Value, fallback os.FileMode) os.FileM
 		}
 	}
 	if text, ok := native.Export(vm, value).(string); ok {
-		mode, err := strconv.ParseUint(text, 8, 32)
+		mode, err := strconv.ParseUint(strings.TrimSpace(text), 8, 32)
 		if err == nil {
 			return os.FileMode(mode)
 		}
+		return fallback
 	}
-	return os.FileMode(native.Int(vm, value))
+	n := native.Float(vm, value)
+	if math.IsNaN(n) || math.IsInf(n, 0) || n < 0 {
+		return fallback
+	}
+	return os.FileMode(int64(n))
 }
 func fsAccessMode(vm *moejs.Runtime, value moejs.Value) int {
 	if native.IsNil(value) || value.IsUndefined() || value.IsNull() {
