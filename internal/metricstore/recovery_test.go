@@ -29,8 +29,10 @@ func prepareRecoveryTest(t *testing.T) {
 	storeMu.Lock()
 	previousStore := store
 	previousFingerprint := storeFingerprint
+	previousConnFingerprint := storeConnFingerprint
 	store = nil
 	storeFingerprint = ""
+	storeConnFingerprint = ""
 	storeMu.Unlock()
 	storeInitMu.Unlock()
 
@@ -42,6 +44,7 @@ func prepareRecoveryTest(t *testing.T) {
 		storeMu.Lock()
 		store = previousStore
 		storeFingerprint = previousFingerprint
+		storeConnFingerprint = previousConnFingerprint
 		storeMu.Unlock()
 	})
 }

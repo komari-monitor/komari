@@ -33,8 +33,8 @@ func (s *Store) ReplaceRollupPoints(ctx context.Context, interval time.Duration,
 		return err
 	}
 
-	tiers := make([]time.Duration, 0, len(s.cfg.RollupPolicy.Tiers))
-	for _, tier := range s.cfg.RollupPolicy.Tiers {
+	tiers := make([]time.Duration, 0, len(s.rollupPolicy().Tiers))
+	for _, tier := range s.rollupPolicy().Tiers {
 		if tier.Interval <= interval {
 			tiers = append(tiers, tier.Interval)
 		}
@@ -60,7 +60,7 @@ func (s *Store) ReplaceRollupPoints(ctx context.Context, interval time.Duration,
 			if _, exists := group.buckets[key]; exists {
 				return fmt.Errorf("%w: duplicate pre-aggregated point for metric %q at %s", ErrInvalidArgument, point.metricName, fromMillis(key.bucket))
 			}
-			bucket := newRollupBucket(s.cfg.RollupPolicy.compression())
+			bucket := newRollupBucket(s.rollupPolicy().compression())
 			bucket.tagsHash, bucket.tagsJSON = point.tagsHash, point.tagsJSON
 			bucket.labelsHash, bucket.labelsJSON = point.labelsHash, point.labelsJSON
 			bucket.addPoint(point.value, point.timestamp)
@@ -102,7 +102,7 @@ func (s *Store) RebuildCoarserRollups(ctx context.Context, source time.Duration)
 		return err
 	}
 	sourceIndex := -1
-	for i, tier := range s.cfg.RollupPolicy.Tiers {
+	for i, tier := range s.rollupPolicy().Tiers {
 		if tier.Interval == source {
 			sourceIndex = i
 			break
@@ -111,7 +111,7 @@ func (s *Store) RebuildCoarserRollups(ctx context.Context, source time.Duration)
 	if sourceIndex < 0 {
 		return fmt.Errorf("%w: source rollup interval %s is not configured", ErrInvalidArgument, source)
 	}
-	if sourceIndex == len(s.cfg.RollupPolicy.Tiers)-1 {
+	if sourceIndex == len(s.rollupPolicy().Tiers)-1 {
 		return nil
 	}
 
@@ -140,8 +140,8 @@ func (s *Store) RebuildCoarserRollups(ctx context.Context, source time.Duration)
 			}
 			current[key] = row.bucketData
 		}
-		for _, tier := range s.cfg.RollupPolicy.Tiers[sourceIndex+1:] {
-			current = buildCoarserBucketsFromDelta(current, tier.Interval, s.cfg.RollupPolicy.compression())
+		for _, tier := range s.rollupPolicy().Tiers[sourceIndex+1:] {
+			current = buildCoarserBucketsFromDelta(current, tier.Interval, s.rollupPolicy().compression())
 			keys := make([]rollupKey, 0, len(current))
 			for key := range current {
 				keys = append(keys, key)
@@ -158,7 +158,7 @@ func (s *Store) RebuildCoarserRollups(ctx context.Context, source time.Duration)
 }
 
 func (s *Store) hasRollupTier(interval time.Duration) bool {
-	for _, tier := range s.cfg.RollupPolicy.Tiers {
+	for _, tier := range s.rollupPolicy().Tiers {
 		if tier.Interval == interval {
 			return true
 		}

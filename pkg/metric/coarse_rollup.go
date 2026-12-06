@@ -196,7 +196,7 @@ func (s *Store) takeClosedCoarseRollups(now time.Time) []closedCoarseRollup {
 		if key.interval != interval || coarseCloseAt(key) > nowMilli {
 			continue
 		}
-		bucket := newRollupBucket(s.cfg.RollupPolicy.compression())
+		bucket := newRollupBucket(s.rollupPolicy().compression())
 		childKeys := make([]rollupKey, 0, len(parent.children))
 		for childKey := range parent.children {
 			childKeys = append(childKeys, childKey)
@@ -343,6 +343,234 @@ func (s *Store) upsertClosedCoarseBucketsTx(ctx context.Context, metricName stri
 	return len(rows), nil
 }
 
+// FlushAllHot persists every active in-memory minute bucket without closing
+// the Store. Reload calls it before opening a replacement Store against the
+// same database so the replacement can hydrate complete unsealed coarse buckets.
+func (s *Store) FlushAllHot(ctx context.Context) error {
+	if err := s.ensureOpen(); err != nil {
+		return err
+	}
+	s.retentionMu.RLock()
+	defer s.retentionMu.RUnlock()
+	if err := s.ensureOpen(); err != nil {
+		return err
+	}
+	s.ingestMu.Lock()
+	defer s.ingestMu.Unlock()
+	return s.flushAllHotRollups(ctx)
+}
+
+// hydrateUnsealedCoarseRollups rebuilds in-memory unsealed coarse rollup
+// parents from already-persisted finer buckets in the database. This prevents
+// history gaps across process restarts and Store rebuild reloads without
+// double-counting already-sealed parents.
+func (s *Store) hydrateUnsealedCoarseRollups(ctx context.Context, now time.Time) (int, error) {
+	policy := s.rollupPolicy()
+	if len(policy.Tiers) < 2 {
+		return 0, nil
+	}
+	defs, err := s.ListMetrics(ctx)
+	if err != nil {
+		return 0, err
+	}
+	metricPolicies := make(map[string]RollupPolicy, len(defs))
+	for _, def := range defs {
+		if def.RetentionDays <= 0 {
+			continue
+		}
+		metricPolicies[def.Name] = policy.withMetricRetention(time.Duration(def.RetentionDays) * 24 * time.Hour)
+	}
+	if len(metricPolicies) == 0 {
+		return 0, nil
+	}
+
+	now = now.UTC()
+	nowMilli := now.UnixMilli()
+	graceMilli := coarseRollupGrace.Milliseconds()
+	compression := policy.compression()
+	restored := 0
+
+	for tierIdx := 1; tierIdx < len(policy.Tiers); tierIdx++ {
+		fineInterval := policy.Tiers[tierIdx-1].Interval
+		coarseInterval := policy.Tiers[tierIdx].Interval
+		coarseMilli := coarseInterval.Milliseconds()
+		if coarseMilli <= 0 {
+			continue
+		}
+
+		fineResID, ok, err := s.lookupResolutionID(ctx, fineInterval)
+		if err != nil {
+			return restored, err
+		}
+		if !ok {
+			continue
+		}
+
+		minParentBucket := bucketStartMillis(nowMilli-coarseMilli-graceMilli, coarseMilli)
+		if minParentBucket+coarseMilli+graceMilli <= nowMilli {
+			minParentBucket += coarseMilli
+		}
+
+		// Record parents already persisted in DB so we never re-stage or
+		// duplicate a previously sealed coarse bucket.
+		persistedParents := make(map[coarseRollupKey]struct{})
+		if coarseResID, hasCoarse, err := s.lookupResolutionID(ctx, coarseInterval); err != nil {
+			return restored, err
+		} else if hasCoarse {
+			pRows, err := s.reader().QueryContext(
+				ctx,
+				`SELECT s.metric_name, s.entity_id, s.tags_hash, l.labels_hash, r.bucket_milli
+				 FROM `+s.tables.rollups+` r
+				 JOIN `+s.tables.series+` s ON s.id = r.series_id
+				 JOIN `+s.tables.labels+` l ON l.id = r.label_id
+				 WHERE r.resolution_id = `+s.dialect.placeholder(1)+` AND r.bucket_milli >= `+s.dialect.placeholder(2),
+				coarseResID, minParentBucket,
+			)
+			if err != nil {
+				return restored, err
+			}
+			for pRows.Next() {
+				var metricName, entityID, tagsHash, labelsHash string
+				var bucketMilli int64
+				if err := pRows.Scan(&metricName, &entityID, &tagsHash, &labelsHash, &bucketMilli); err != nil {
+					pRows.Close()
+					return restored, err
+				}
+				persistedParents[coarseRollupKey{
+					metricName: metricName,
+					interval:   coarseInterval,
+					rollupKey: rollupKey{
+						entityID:   entityID,
+						tagsHash:   tagsHash,
+						labelsHash: labelsHash,
+						bucket:     bucketMilli,
+					},
+				}] = struct{}{}
+			}
+			pErr := pRows.Err()
+			pRows.Close()
+			if pErr != nil {
+				return restored, pErr
+			}
+		}
+
+		rows, err := s.reader().QueryContext(
+			ctx,
+			`SELECT s.metric_name, s.entity_id, s.tags_hash, s.tags, l.labels_hash, l.labels,
+			        r.bucket_milli, r.count, r.sum, r.sum_sq, r.min_val, r.max_val,
+			        r.first_val, r.first_ts_milli, r.last_val, r.last_ts_milli, r.digest
+			 FROM `+s.tables.rollups+` r
+			 JOIN `+s.tables.series+` s ON s.id = r.series_id
+			 JOIN `+s.tables.labels+` l ON l.id = r.label_id
+			 WHERE r.resolution_id = `+s.dialect.placeholder(1)+` AND r.bucket_milli >= `+s.dialect.placeholder(2)+` AND r.bucket_milli <= `+s.dialect.placeholder(3),
+			fineResID, minParentBucket, nowMilli,
+		)
+		if err != nil {
+			return restored, err
+		}
+
+		for rows.Next() {
+			var metricName, entityID, tagsHash, labelsHash string
+			var tagsRaw, labelsRaw any
+			var bucketMilli, count, firstTS, lastTS int64
+			var sum, sumSq, minVal, maxVal, firstVal, lastVal float64
+			var digestBytes []byte
+			if err := rows.Scan(
+				&metricName, &entityID, &tagsHash, &tagsRaw, &labelsHash, &labelsRaw,
+				&bucketMilli, &count, &sum, &sumSq, &minVal, &maxVal,
+				&firstVal, &firstTS, &lastVal, &lastTS, &digestBytes,
+			); err != nil {
+				rows.Close()
+				return restored, err
+			}
+			if count <= 0 {
+				continue
+			}
+			mp, ok := metricPolicies[metricName]
+			if !ok {
+				continue
+			}
+			higher, enabled := coarseHigherTiers(mp, coarseInterval)
+			if !enabled {
+				continue
+			}
+			parentBucket := bucketStartMillis(bucketMilli, coarseMilli)
+			if parentBucket+coarseMilli+graceMilli <= nowMilli {
+				continue
+			}
+			parentKey := coarseRollupKey{
+				metricName: metricName,
+				interval:   coarseInterval,
+				rollupKey: rollupKey{
+					entityID:   entityID,
+					tagsHash:   tagsHash,
+					labelsHash: labelsHash,
+					bucket:     parentBucket,
+				},
+			}
+			if _, exists := persistedParents[parentKey]; exists {
+				continue
+			}
+			tagsJSON, err := rawJSONToString(tagsRaw)
+			if err != nil {
+				rows.Close()
+				return restored, err
+			}
+			labelsJSON, err := rawJSONToString(labelsRaw)
+			if err != nil {
+				rows.Close()
+				return restored, err
+			}
+			d, err := digestFromRollup(count, minVal, maxVal, digestBytes, compression)
+			if err != nil {
+				rows.Close()
+				return restored, err
+			}
+			childKey := rollupKey{
+				entityID:   entityID,
+				tagsHash:   tagsHash,
+				labelsHash: labelsHash,
+				bucket:     bucketMilli,
+			}
+			child := &rollupBucket{
+				count: count, sum: sum, sumSq: sumSq,
+				min: minVal, max: maxVal,
+				firstVal: firstVal, firstTS: firstTS,
+				lastVal: lastVal, lastTS: lastTS,
+				digest:     d,
+				tagsHash:   tagsHash,
+				tagsJSON:   tagsJSON,
+				labelsHash: labelsHash,
+				labelsJSON: labelsJSON,
+			}
+			s.addCoarseChildren(metricName, coarseInterval, higher, map[rollupKey]*rollupBucket{
+				childKey: child,
+			})
+			restored++
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return restored, err
+		}
+		rows.Close()
+	}
+	return restored, nil
+}
+
+func coarseHigherTiers(policy RollupPolicy, coarseInterval time.Duration) ([]time.Duration, bool) {
+	for i, tier := range policy.Tiers {
+		if tier.Interval != coarseInterval {
+			continue
+		}
+		higher := make([]time.Duration, 0, len(policy.Tiers)-i-1)
+		for _, next := range policy.Tiers[i+1:] {
+			higher = append(higher, next.Interval)
+		}
+		return higher, true
+	}
+	return nil, false
+}
+
 // FlushCoarse seals due in-memory parent buckets. It is primarily called by
 // the scheduled compactor so a series that stops reporting still closes.
 func (s *Store) FlushCoarse(ctx context.Context, now time.Time) (int, error) {
@@ -365,7 +593,7 @@ func (s *Store) metricRollupPolicyTx(ctx context.Context, metricName string, tx 
 	if retentionDays <= 0 {
 		return RollupPolicy{}, nil
 	}
-	return s.cfg.RollupPolicy.withMetricRetention(time.Duration(retentionDays) * 24 * time.Hour), nil
+	return s.rollupPolicy().withMetricRetention(time.Duration(retentionDays) * 24 * time.Hour), nil
 }
 
 func (s *Store) metricRollupPolicy(ctx context.Context, metricName string) (RollupPolicy, error) {
@@ -374,7 +602,7 @@ func (s *Store) metricRollupPolicy(ctx context.Context, metricName string) (Roll
 	if err == sql.ErrNoRows {
 		// Preserve AggregateRollup's historical empty-result behavior for an
 		// unknown metric rather than turning a read into an ErrNotFound.
-		return s.cfg.RollupPolicy, nil
+		return s.rollupPolicy(), nil
 	}
 	if err != nil {
 		return RollupPolicy{}, err
@@ -382,7 +610,7 @@ func (s *Store) metricRollupPolicy(ctx context.Context, metricName string) (Roll
 	if retentionDays <= 0 {
 		return RollupPolicy{}, nil
 	}
-	return s.cfg.RollupPolicy.withMetricRetention(time.Duration(retentionDays) * 24 * time.Hour), nil
+	return s.rollupPolicy().withMetricRetention(time.Duration(retentionDays) * 24 * time.Hour), nil
 }
 
 func (s *Store) deleteCoarseRollups(metricName string) {

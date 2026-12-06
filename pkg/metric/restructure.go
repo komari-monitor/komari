@@ -930,9 +930,9 @@ func (s *Store) validateNormalizedRestructure(ctx context.Context, expectedDefin
 			_ = digestRows.Close()
 			return err
 		}
-		if digest.compression != s.cfg.RollupPolicy.compression() {
+		if digest.compression != s.rollupPolicy().compression() {
 			_ = digestRows.Close()
-			return fmt.Errorf("rollup t-digest compression = %v, want %v", digest.compression, s.cfg.RollupPolicy.compression())
+			return fmt.Errorf("rollup t-digest compression = %v, want %v", digest.compression, s.rollupPolicy().compression())
 		}
 	}
 	if err := digestRows.Err(); err != nil {
@@ -942,9 +942,9 @@ func (s *Store) validateNormalizedRestructure(ctx context.Context, expectedDefin
 	if err := digestRows.Close(); err != nil {
 		return err
 	}
-	allowed := make([]string, 0, len(s.cfg.RollupPolicy.Tiers))
-	args := make([]any, 0, len(s.cfg.RollupPolicy.Tiers))
-	for i, tier := range s.cfg.RollupPolicy.Tiers {
+	allowed := make([]string, 0, len(s.rollupPolicy().Tiers))
+	args := make([]any, 0, len(s.rollupPolicy().Tiers))
+	for i, tier := range s.rollupPolicy().Tiers {
 		allowed = append(allowed, s.dialect.placeholder(i+1))
 		args = append(args, tier.Interval.Milliseconds())
 	}
@@ -1325,7 +1325,7 @@ func (s *Store) writeRestructureRollupGroupTx(ctx context.Context, group *restru
 
 func (s *Store) rebuildDailyRollups(ctx context.Context) error {
 	var hourly, daily time.Duration
-	for _, tier := range s.cfg.RollupPolicy.Tiers {
+	for _, tier := range s.rollupPolicy().Tiers {
 		switch tier.Interval {
 		case time.Hour:
 			hourly = tier.Interval
@@ -1356,7 +1356,7 @@ func (s *Store) rebuildDailyRollups(ctx context.Context) error {
 			key := rollupKey{entityID: row.entityID, tagsHash: row.bucketData.tagsHash, labelsHash: row.bucketData.labelsHash, bucket: bucketStartMillis(row.bucket, daily.Milliseconds())}
 			bucket := buckets[key]
 			if bucket == nil {
-				bucket = newRollupBucket(s.cfg.RollupPolicy.compression())
+				bucket = newRollupBucket(s.rollupPolicy().compression())
 				bucket.tagsHash, bucket.tagsJSON = row.bucketData.tagsHash, row.bucketData.tagsJSON
 				bucket.labelsHash, bucket.labelsJSON = row.bucketData.labelsHash, row.bucketData.labelsJSON
 				buckets[key] = bucket

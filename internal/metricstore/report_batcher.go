@@ -39,8 +39,11 @@ var (
 const (
 	reportBatchInterval     = 3 * time.Second
 	reportBatchQueueSize    = 512
+	reportBatchMaxRecords   = 256
+	reportPendingMaxRecords = 2048
 	pingBatchQueueSize      = 4096
 	pingBatchMaxRecords     = 512
+	pingPendingMaxRecords   = 8192
 	reportBatchWriteTimeout = 10 * time.Second
 	// Longer gaps have no reliable per-bucket traffic attribution.
 	maxTrafficReportGap = 15 * time.Minute
@@ -213,8 +216,12 @@ func (w *reportBatchWorker) run() {
 	for {
 		select {
 		case request := <-w.requests:
-			pending = append(pending, drainQueue(w.queue, reportBatchQueueSize)...)
-			pendingPings = append(pendingPings, drainQueue(w.pingQueue, pingBatchQueueSize)...)
+			if dropped := appendBoundedPending(&pending, drainQueue(w.queue, reportBatchQueueSize), reportPendingMaxRecords); dropped > 0 {
+				logger.Errorf("metricstore", "dropped %d oldest pending metric reports (backlog limit %d reached)", dropped, reportPendingMaxRecords)
+			}
+			if dropped := appendBoundedPending(&pendingPings, drainQueue(w.pingQueue, pingBatchQueueSize), pingPendingMaxRecords); dropped > 0 {
+				logger.Errorf("metricstore", "dropped %d oldest pending ping records (backlog limit %d reached)", dropped, pingPendingMaxRecords)
+			}
 			err := errors.Join(
 				writePendingReports(request.ctx, &pending),
 				writePendingPingRecords(request.ctx, &pendingPings),
@@ -229,11 +236,15 @@ func (w *reportBatchWorker) run() {
 			}
 			request.done <- err
 		case <-ticker.C:
-			pendingPings = append(pendingPings, drainQueue(w.pingQueue, pingBatchQueueSize)...)
+			if dropped := appendBoundedPending(&pendingPings, drainQueue(w.pingQueue, pingBatchQueueSize), pingPendingMaxRecords); dropped > 0 {
+				logger.Errorf("metricstore", "dropped %d oldest pending ping records (backlog limit %d reached)", dropped, pingPendingMaxRecords)
+			}
 			if err := writePendingPingRecords(context.Background(), &pendingPings); err != nil {
 				logger.Errorf("metricstore", "failed to flush ping batch: %v", err)
 			}
-			pending = append(pending, drainQueue(w.queue, reportBatchQueueSize)...)
+			if dropped := appendBoundedPending(&pending, drainQueue(w.queue, reportBatchQueueSize), reportPendingMaxRecords); dropped > 0 {
+				logger.Errorf("metricstore", "dropped %d oldest pending metric reports (backlog limit %d reached)", dropped, reportPendingMaxRecords)
+			}
 			if err := writePendingReports(context.Background(), &pending); err != nil {
 				logger.Errorf("metricstore", "failed to flush metric report batch: %v", err)
 			}
@@ -276,34 +287,96 @@ func drainQueue[T any](queue <-chan T, limit int) []T {
 	return items
 }
 
-// writePendingReports commits all pending reports as one batch and keeps them
-// for the next attempt when the write fails.
+// appendBoundedPending appends incoming items to pending while enforcing a hard
+// maximum backlog size. When overloaded (e.g. a stalled database), it drops the
+// oldest entries and compacts into a freshly sized slice so memory cannot grow
+// without bound.
+func appendBoundedPending[T any](pending *[]T, incoming []T, maxLen int) int {
+	if len(incoming) == 0 {
+		return 0
+	}
+	if maxLen <= 0 {
+		*pending = append(*pending, incoming...)
+		return 0
+	}
+	total := len(*pending) + len(incoming)
+	if total <= maxLen {
+		*pending = append(*pending, incoming...)
+		return 0
+	}
+	dropped := total - maxLen
+	next := make([]T, maxLen)
+	if dropped >= len(*pending) {
+		copy(next, incoming[dropped-len(*pending):])
+	} else {
+		kept := copy(next, (*pending)[dropped:])
+		copy(next[kept:], incoming)
+	}
+	*pending = next
+	return dropped
+}
+
+// advancePending removes consumed leading elements, zeroes their references for
+// GC, and releases oversized backing arrays once drained.
+func advancePending[T any](pending *[]T, consumed int) {
+	if consumed <= 0 {
+		return
+	}
+	s := *pending
+	if consumed >= len(s) {
+		clear(s)
+		*pending = nil
+		return
+	}
+	clear(s[:consumed])
+	remaining := len(s) - consumed
+	if remaining <= cap(s)/2 {
+		compacted := make([]T, remaining)
+		copy(compacted, s[consumed:])
+		*pending = compacted
+		return
+	}
+	*pending = s[consumed:]
+}
+
+// writePendingReports commits pending reports in bounded chunks so a large
+// backlog cannot trigger oversized allocations or repeated full-batch timeouts.
 func writePendingReports(ctx context.Context, pending *[]v2.Report) error {
-	if len(*pending) == 0 {
-		return nil
+	return writePendingReportsWith(ctx, pending, reportBatchMaxRecords, writeReportBatch)
+}
+
+func writePendingReportsWith(
+	ctx context.Context,
+	pending *[]v2.Report,
+	maxBatch int,
+	writer func(context.Context, []v2.Report) ([]v2.Report, error),
+) error {
+	if maxBatch <= 0 {
+		maxBatch = reportBatchMaxRecords
 	}
-	writeCtx, cancel := context.WithTimeout(ctx, reportBatchWriteTimeout)
-	defer cancel()
-	if _, err := writeReportBatch(writeCtx, *pending); err != nil {
-		return err
+	for len(*pending) > 0 {
+		batchSize := min(len(*pending), maxBatch)
+		writeCtx, cancel := context.WithTimeout(ctx, reportBatchWriteTimeout)
+		_, err := writer(writeCtx, (*pending)[:batchSize])
+		cancel()
+		if err != nil {
+			return err
+		}
+		advancePending(pending, batchSize)
 	}
-	*pending = (*pending)[:0]
 	return nil
 }
 
 func writePendingPingRecords(ctx context.Context, pending *[]models.PingRecord) error {
 	for len(*pending) > 0 {
-		batchSize := len(*pending)
-		if batchSize > pingBatchMaxRecords {
-			batchSize = pingBatchMaxRecords
-		}
+		batchSize := min(len(*pending), pingBatchMaxRecords)
 		writeCtx, cancel := context.WithTimeout(ctx, reportBatchWriteTimeout)
 		err := writePingRecords(writeCtx, (*pending)[:batchSize])
 		cancel()
 		if err != nil {
 			return err
 		}
-		*pending = (*pending)[batchSize:]
+		advancePending(pending, batchSize)
 	}
 	return nil
 }

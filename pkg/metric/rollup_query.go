@@ -122,10 +122,10 @@ func seriesResolutionForPolicy(start time.Time, interval time.Duration, now time
 }
 
 func (s *Store) CompatibleSeriesInterval(start, now time.Time, interval time.Duration) time.Duration {
-	if interval <= 0 || !s.cfg.RollupPolicy.Enabled() {
+	if interval <= 0 || !s.rollupPolicy().Enabled() {
 		return interval
 	}
-	policy := s.cfg.RollupPolicy
+	policy := s.rollupPolicy()
 	if interval < policy.Tiers[0].Interval {
 		interval = policy.Tiers[0].Interval
 	}
@@ -188,7 +188,7 @@ func (s *Store) scanRollupRowsBetweenWith(ctx context.Context, q querier, metric
 		return nil, err
 	}
 	defer rows.Close()
-	return scanStoredRollupsForMaintenance(rows, needDigest, s.cfg.RollupPolicy.compression())
+	return scanStoredRollupsForMaintenance(rows, needDigest, s.rollupPolicy().compression())
 }
 
 func joinSQLWith(parts []string, separator string) string {

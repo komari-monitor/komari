@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
@@ -97,15 +98,59 @@ type Store struct {
 	definitionCache    map[string]int
 	definitionCacheAt  time.Time
 	definitionCacheGen uint64
+	// cleanupBatchSize bounds rows removed per retention transaction; zero uses
+	// defaultCleanupDeleteBatchSize. Tests may lower it to exercise multi-batch
+	// deletes and interleaving.
+	cleanupBatchSize int
+	// policy holds the live RollupPolicy so in-place config reloads can update
+	// retention/tier settings without recreating the Store or dropping unsealed
+	// in-memory rollups.
+	policy atomic.Pointer[RollupPolicy]
 }
 
-const definitionCacheTTL = time.Second
+const (
+	definitionCacheTTL            = time.Second
+	defaultCleanupDeleteBatchSize = 5000
+	cleanupSeriesChunkSize        = 200
+)
 
 func (s *Store) invalidateDefinitionCache() {
 	s.definitionCacheMu.Lock()
 	s.definitionCache = nil
 	s.definitionCacheGen++
 	s.definitionCacheMu.Unlock()
+}
+
+func cloneRollupPolicy(policy RollupPolicy) RollupPolicy {
+	cloned := policy
+	if len(policy.Tiers) > 0 {
+		cloned.Tiers = append([]RollupTier(nil), policy.Tiers...)
+	}
+	return cloned
+}
+
+func (s *Store) rollupPolicy() RollupPolicy {
+	if p := s.policy.Load(); p != nil {
+		return *p
+	}
+	return s.cfg.RollupPolicy
+}
+
+// UpdateRollupPolicy replaces the active rollup policy in place without closing
+// connections or discarding in-memory raw, hot, or unsealed coarse buckets.
+func (s *Store) UpdateRollupPolicy(policy RollupPolicy) error {
+	if err := policy.Validate(); err != nil {
+		return err
+	}
+	s.retentionMu.Lock()
+	defer s.retentionMu.Unlock()
+	if err := s.ensureOpen(); err != nil {
+		return err
+	}
+	cloned := cloneRollupPolicy(policy)
+	s.policy.Store(&cloned)
+	s.invalidateDefinitionCache()
+	return nil
 }
 
 // metricRetentions returns retention days keyed by metric name. The returned
@@ -175,6 +220,8 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		hotReplace: make(map[hotRollupKey]struct{}),
 		coarse:     make(map[coarseRollupKey]*coarseRollup),
 	}
+	initialPolicy := cloneRollupPolicy(cfg.RollupPolicy)
+	s.policy.Store(&initialPolicy)
 
 	if cfg.DB != nil {
 		s.db = cfg.DB
@@ -257,6 +304,10 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 
 	if cfg.AutoMigrate {
 		if err := s.Migrate(ctx); err != nil {
+			s.closeDBs()
+			return nil, err
+		}
+		if _, err := s.hydrateUnsealedCoarseRollups(ctx, time.Now().UTC()); err != nil {
 			s.closeDBs()
 			return nil, err
 		}
@@ -1253,7 +1304,7 @@ func (s *Store) Stats(ctx context.Context, query Query) (Stats, error) {
 		}
 		return Stats{}, ErrNoData
 	}
-	bucket := newRollupBucket(s.cfg.RollupPolicy.compression())
+	bucket := newRollupBucket(s.rollupPolicy().compression())
 	for _, row := range rows {
 		bucket.mergeStored(row.bucketData)
 	}
@@ -1281,6 +1332,8 @@ func valueFromPoints(points []Point, aggregation Aggregation) float64 {
 
 // DeleteBefore deletes retained raw points and summaries older than a cutoff
 // across every resolution, including matching active in-memory minute buckets.
+// Database deletes run in bounded transactions and release retentionMu between
+// batches so concurrent report writes are not stalled behind large deletions.
 func (s *Store) DeleteBefore(ctx context.Context, metricName string, before time.Time) (int64, error) {
 	if err := s.ensureOpen(); err != nil {
 		return 0, err
@@ -1288,35 +1341,41 @@ func (s *Store) DeleteBefore(ctx context.Context, metricName string, before time
 	if before.IsZero() {
 		return 0, fmt.Errorf("%w: before time is required", ErrInvalidArgument)
 	}
+	before = before.UTC()
+
+	var seriesIDs []int64
+	filterByMetric := strings.TrimSpace(metricName) != ""
+	if filterByMetric {
+		var err error
+		seriesIDs, err = s.lookupSeriesIDsByMetrics(ctx, []string{metricName})
+		if err != nil {
+			return 0, err
+		}
+	}
+
+	var deleted int64
+	if !filterByMetric || len(seriesIDs) > 0 {
+		for _, tier := range s.rollupPolicy().Tiers {
+			resolutionID, ok, err := s.lookupResolutionID(ctx, tier.Interval)
+			if err != nil {
+				return deleted, err
+			}
+			if !ok {
+				continue
+			}
+			cutoff := bucketStartMillis(before.UnixMilli(), tier.Interval.Milliseconds())
+			n, err := s.deleteRollupsInBatches(ctx, &resolutionID, seriesIDs, &cutoff)
+			deleted += n
+			if err != nil {
+				return deleted, err
+			}
+		}
+	}
+
 	s.retentionMu.Lock()
 	defer s.retentionMu.Unlock()
-
-	before = before.UTC()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	var deleted int64
-	for _, tier := range s.cfg.RollupPolicy.Tiers {
-		args := []any{tier.Interval.Milliseconds(), bucketStartMillis(before.UnixMilli(), tier.Interval.Milliseconds())}
-		where := "resolution_id IN (SELECT id FROM " + s.tables.resolutions + " WHERE resolution_milli = " + s.dialect.placeholder(1) + ") AND bucket_milli < " + s.dialect.placeholder(2)
-		if strings.TrimSpace(metricName) != "" {
-			args = append(args, metricName)
-			where += " AND series_id IN (SELECT id FROM " + s.tables.series + " WHERE metric_name = " + s.dialect.placeholder(3) + ")"
-		}
-		res, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE %s`, s.tables.rollups, where), args...)
-		if err != nil {
-			return 0, err
-		}
-		count, err := res.RowsAffected()
-		if err != nil {
-			return 0, err
-		}
-		deleted += count
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
+	if err := s.ensureOpen(); err != nil {
+		return deleted, err
 	}
 	raw := s.deleteRawBefore(metricName, before.UnixMilli())
 	hotCutoff := fromMillis(bucketStartMillis(before.UnixMilli(), time.Minute.Milliseconds()))
@@ -1324,26 +1383,18 @@ func (s *Store) DeleteBefore(ctx context.Context, metricName string, before time
 	return deleted + raw + hot, hotErr
 }
 
-// CleanupExpired deletes data past each metric's effective retention in one
-// transaction. Definitions that share a tier/cutoff share one DELETE, keeping
-// the scheduled cleanup out of the report write path and avoiding per-metric
-// index churn.
+// CleanupExpired deletes data past each metric's effective retention in bounded
+// short transactions. Releasing retentionMu between batches keeps scheduled
+// cleanup from blocking concurrent report writes or holding long MySQL locks.
 func (s *Store) CleanupExpired(ctx context.Context, now time.Time) (int64, error) {
 	if err := s.ensureOpen(); err != nil {
 		return 0, err
 	}
-	s.retentionMu.Lock()
-	defer s.retentionMu.Unlock()
 
 	defs, err := s.ListMetrics(ctx)
 	if err != nil {
 		return 0, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = tx.Rollback() }()
 
 	type cleanupGroupKey struct {
 		interval    time.Duration
@@ -1353,17 +1404,18 @@ func (s *Store) CleanupExpired(ctx context.Context, now time.Time) (int64, error
 	groups := make(map[cleanupGroupKey][]string)
 	disabled := make([]string, 0)
 	now = now.UTC()
+	basePolicy := s.rollupPolicy()
 	for _, def := range defs {
 		if def.RetentionDays == 0 {
 			disabled = append(disabled, def.Name)
 			continue
 		}
-		policy := s.cfg.RollupPolicy.withMetricRetention(time.Duration(def.RetentionDays) * 24 * time.Hour)
+		policy := basePolicy.withMetricRetention(time.Duration(def.RetentionDays) * 24 * time.Hour)
 		retained := make(map[time.Duration]time.Duration, len(policy.Tiers))
 		for _, tier := range policy.Tiers {
 			retained[tier.Interval] = tier.Retention
 		}
-		for _, tier := range s.cfg.RollupPolicy.Tiers {
+		for _, tier := range basePolicy.Tiers {
 			retention, keep := retained[tier.Interval]
 			if !keep {
 				key := cleanupGroupKey{interval: tier.Interval, all: true}
@@ -1378,12 +1430,42 @@ func (s *Store) CleanupExpired(ctx context.Context, now time.Time) (int64, error
 
 	var total int64
 	if len(disabled) > 0 {
-		deleted, err := s.deleteRollupsForMetricsTx(ctx, disabled, tx)
+		// Clear in-memory buffers for disabled metrics first under a brief lock;
+		// RetentionDays == 0 prevents concurrent writes from repopulating them.
+		s.retentionMu.Lock()
+		if err := s.ensureOpen(); err != nil {
+			s.retentionMu.Unlock()
+			return total, err
+		}
+		for _, name := range disabled {
+			raw, rawErr := s.deleteRawPoints(name, "", nil)
+			hot, hotErr := s.deleteHotRollups(name, "", nil, nil)
+			total += raw + hot
+			s.deleteCoarseRollups(name)
+			if rawErr != nil {
+				s.retentionMu.Unlock()
+				return total, rawErr
+			}
+			if hotErr != nil {
+				s.retentionMu.Unlock()
+				return total, hotErr
+			}
+		}
+		s.retentionMu.Unlock()
+
+		seriesIDs, err := s.lookupSeriesIDsByMetrics(ctx, disabled)
 		if err != nil {
 			return total, err
 		}
-		total += deleted
+		if len(seriesIDs) > 0 {
+			deleted, err := s.deleteRollupsInBatches(ctx, nil, seriesIDs, nil)
+			total += deleted
+			if err != nil {
+				return total, err
+			}
+		}
 	}
+
 	keys := make([]cleanupGroupKey, 0, len(groups))
 	for key := range groups {
 		keys = append(keys, key)
@@ -1398,34 +1480,60 @@ func (s *Store) CleanupExpired(ctx context.Context, now time.Time) (int64, error
 		return keys[i].beforeMilli < keys[j].beforeMilli
 	})
 	for _, key := range keys {
-		deleted, err := s.deleteRollupGroupTx(ctx, groups[key], key.interval, key.beforeMilli, key.all, tx)
+		resolutionID, ok, err := s.lookupResolutionID(ctx, key.interval)
 		if err != nil {
 			return total, err
 		}
+		if !ok {
+			continue
+		}
+		seriesIDs, err := s.lookupSeriesIDsByMetrics(ctx, groups[key])
+		if err != nil {
+			return total, err
+		}
+		if len(seriesIDs) == 0 {
+			continue
+		}
+		var cutoff *int64
+		if !key.all {
+			before := key.beforeMilli
+			cutoff = &before
+		}
+		deleted, err := s.deleteRollupsInBatches(ctx, &resolutionID, seriesIDs, cutoff)
 		total += deleted
-	}
-	if err := tx.Commit(); err != nil {
-		return total, err
-	}
-
-	for _, name := range disabled {
-		raw, rawErr := s.deleteRawPoints(name, "", nil)
-		hot, hotErr := s.deleteHotRollups(name, "", nil, nil)
-		total += raw + hot
-		if rawErr != nil {
-			return total, rawErr
+		if err != nil {
+			return total, err
 		}
-		if hotErr != nil {
-			return total, hotErr
-		}
-		s.deleteCoarseRollups(name)
 	}
 	return total, nil
 }
 
-func (s *Store) deleteRollupsForMetricsTx(ctx context.Context, names []string, tx *sql.Tx) (int64, error) {
+func (s *Store) effectiveCleanupBatchSize() int {
+	if s.cleanupBatchSize > 0 {
+		return s.cleanupBatchSize
+	}
+	return defaultCleanupDeleteBatchSize
+}
+
+func (s *Store) lookupResolutionID(ctx context.Context, interval time.Duration) (int64, bool, error) {
+	var id int64
+	err := s.reader().QueryRowContext(
+		ctx,
+		fmt.Sprintf("SELECT id FROM %s WHERE resolution_milli = %s", s.tables.resolutions, s.dialect.placeholder(1)),
+		interval.Milliseconds(),
+	).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return id, true, nil
+}
+
+func (s *Store) lookupSeriesIDsByMetrics(ctx context.Context, names []string) ([]int64, error) {
 	if len(names) == 0 {
-		return 0, nil
+		return nil, nil
 	}
 	placeholders := make([]string, len(names))
 	args := make([]any, len(names))
@@ -1433,35 +1541,106 @@ func (s *Store) deleteRollupsForMetricsTx(ctx context.Context, names []string, t
 		placeholders[i] = s.dialect.placeholder(i + 1)
 		args[i] = name
 	}
-	sqlText := fmt.Sprintf("DELETE FROM %s WHERE series_id IN (SELECT id FROM %s WHERE metric_name IN (%s))", s.tables.rollups, s.tables.series, strings.Join(placeholders, ", "))
+	rows, err := s.reader().QueryContext(
+		ctx,
+		fmt.Sprintf("SELECT id FROM %s WHERE metric_name IN (%s) ORDER BY id", s.tables.series, strings.Join(placeholders, ", ")),
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := make([]int64, 0)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func (s *Store) deleteRollupsInBatches(ctx context.Context, resolutionID *int64, seriesIDs []int64, beforeMilli *int64) (int64, error) {
+	batchSize := s.effectiveCleanupBatchSize()
+	if len(seriesIDs) == 0 {
+		return s.deleteRollupSliceInBatches(ctx, resolutionID, nil, beforeMilli, batchSize)
+	}
+	var total int64
+	for start := 0; start < len(seriesIDs); start += cleanupSeriesChunkSize {
+		end := min(start+cleanupSeriesChunkSize, len(seriesIDs))
+		deleted, err := s.deleteRollupSliceInBatches(ctx, resolutionID, seriesIDs[start:end], beforeMilli, batchSize)
+		total += deleted
+		if err != nil {
+			return total, err
+		}
+	}
+	return total, nil
+}
+
+func (s *Store) deleteRollupSliceInBatches(ctx context.Context, resolutionID *int64, seriesChunk []int64, beforeMilli *int64, batchSize int) (int64, error) {
+	parts := make([]string, 0, 3)
+	args := make([]any, 0, len(seriesChunk)+2)
+	if resolutionID != nil {
+		args = append(args, *resolutionID)
+		parts = append(parts, "resolution_id = "+s.dialect.placeholder(len(args)))
+	}
+	if len(seriesChunk) > 0 {
+		placeholders := make([]string, len(seriesChunk))
+		for i, id := range seriesChunk {
+			args = append(args, id)
+			placeholders[i] = s.dialect.placeholder(len(args))
+		}
+		parts = append(parts, "series_id IN ("+strings.Join(placeholders, ", ")+")")
+	}
+	if beforeMilli != nil {
+		args = append(args, *beforeMilli)
+		parts = append(parts, "bucket_milli < "+s.dialect.placeholder(len(args)))
+	}
+	if len(parts) == 0 {
+		return 0, nil
+	}
+	sqlText := s.dialect.renderDeleteRollupsBatchSQL(s.tables.rollups, strings.Join(parts, " AND "), batchSize)
+
+	var total int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		deleted, err := s.execDeleteRollupBatch(ctx, sqlText, args)
+		total += deleted
+		if err != nil {
+			return total, err
+		}
+		if deleted < int64(batchSize) {
+			return total, nil
+		}
+	}
+}
+
+func (s *Store) execDeleteRollupBatch(ctx context.Context, sqlText string, args []any) (int64, error) {
+	s.retentionMu.Lock()
+	defer s.retentionMu.Unlock()
+	if err := s.ensureOpen(); err != nil {
+		return 0, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
 	res, err := tx.ExecContext(ctx, sqlText, args...)
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
-}
-
-func (s *Store) deleteRollupGroupTx(ctx context.Context, names []string, interval time.Duration, beforeMilli int64, all bool, tx *sql.Tx) (int64, error) {
-	if len(names) == 0 {
-		return 0, nil
-	}
-	args := []any{interval.Milliseconds()}
-	placeholders := make([]string, len(names))
-	for i, name := range names {
-		args = append(args, name)
-		placeholders[i] = s.dialect.placeholder(len(args))
-	}
-	where := "resolution_id IN (SELECT id FROM " + s.tables.resolutions + " WHERE resolution_milli = " + s.dialect.placeholder(1) + ")" +
-		" AND series_id IN (SELECT id FROM " + s.tables.series + " WHERE metric_name IN (" + strings.Join(placeholders, ", ") + "))"
-	if !all {
-		args = append(args, beforeMilli)
-		where += " AND bucket_milli < " + s.dialect.placeholder(len(args))
-	}
-	res, err := tx.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE %s", s.tables.rollups, where), args...)
+	affected, err := res.RowsAffected()
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return affected, nil
 }
 
 // sortedKeys returns sorted map keys.

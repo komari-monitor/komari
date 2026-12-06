@@ -15,12 +15,13 @@ import (
 )
 
 var (
-	store             *metric.Store
-	storeFingerprint  string
-	storeMu           sync.RWMutex
-	storeInitMu       sync.Mutex
-	storeOperations   = newStoreOperationGate()
-	compactOperations = newStoreOperationGate()
+	store                *metric.Store
+	storeFingerprint     string
+	storeConnFingerprint string
+	storeMu              sync.RWMutex
+	storeInitMu          sync.Mutex
+	storeOperations      = newStoreOperationGate()
+	compactOperations    = newStoreOperationGate()
 )
 
 var ErrCompactInProgress = errors.New("metric store compact already in progress")
@@ -103,7 +104,7 @@ func InitializeStore() error {
 		return err
 	}
 
-	activateStore(s, targetFingerprint(cfg), "initialization")
+	activateStore(s, targetFingerprint(cfg), connectionFingerprint(cfg), "initialization")
 	clearStoreClosing()
 
 	logger.Infof("metricstore", "Metric store initialized successfully (driver=%s)", ResolveDriverFromConfig(cfg.Driver, cfg.DSN))
@@ -147,7 +148,7 @@ func RecoverStore(ctx context.Context, cfg *MetricStoreConfig) error {
 		_ = s.Close()
 		return err
 	}
-	activateStore(s, target, "recovery")
+	activateStore(s, target, connectionFingerprint(&recovered), "recovery")
 	clearStoreClosing()
 	logger.Infof("metricstore", "Metric store recovered successfully (driver=%s)", recovered.Driver)
 	return nil
@@ -168,11 +169,12 @@ func saveRecoveredTarget(cfg *MetricStoreConfig, target string) error {
 
 // activateStore publishes s as the active store, then closes the store it
 // replaced. Callers must hold the exclusive operation gate or storeInitMu.
-func activateStore(s *metric.Store, fingerprint, reason string) {
+func activateStore(s *metric.Store, fingerprint, connFingerprint, reason string) {
 	storeMu.Lock()
 	old := store
 	store = s
 	storeFingerprint = fingerprint
+	storeConnFingerprint = connFingerprint
 	storeMu.Unlock()
 	if old == nil {
 		return
@@ -183,8 +185,10 @@ func activateStore(s *metric.Store, fingerprint, reason string) {
 }
 
 // Reload 根据最新配置热重载 metric store，无需重启进程。
-// metric store 始终启用：用新配置打开并建表（内部已 Ping 校验连接），
-// 成功后再替换运行中的 store，最后关闭旧实例。任何失败都会保留旧 store 不变。
+// 当仅修改 rollup 保留时长等策略（连接与表前缀不变）时，原位更新策略，不关闭连接也不丢弃
+// 内存中的 raw / hot / 未封存 coarse 桶；当需要重建连接池但仍指向同一数据库时，先将旧实例
+// 的 1 分钟热桶落盘，再打开新实例以从已持久化细粒度桶完整回填未封存 coarse 桶。
+// 任何失败都会保留旧 store 不变。
 //
 // 注意：Reload 只切换运行中的连接，不会把旧目标（如 SQLite）中的历史数据
 // 搬运到新目标（如 MySQL/PostgreSQL）。跨库数据迁移必须由管理员手动启动。
@@ -202,6 +206,27 @@ func Reload(ctx context.Context) error {
 		return fmt.Errorf("failed to load metric store config: %w", err)
 	}
 
+	nextTarget := targetFingerprint(cfg)
+	nextConn := connectionFingerprint(cfg)
+
+	storeMu.RLock()
+	current := store
+	currentTarget := storeFingerprint
+	currentConn := storeConnFingerprint
+	storeMu.RUnlock()
+
+	if current != nil && currentConn != "" && currentConn == nextConn && currentTarget == nextTarget {
+		policy, err := rollupPolicyFromConfig(cfg)
+		if err != nil {
+			return err
+		}
+		if err := current.UpdateRollupPolicy(policy); err != nil {
+			return err
+		}
+		logger.Infof("metricstore", "Metric store rollup policy updated in-place (driver=%s)", ResolveDriverFromConfig(cfg.Driver, cfg.DSN))
+		return nil
+	}
+
 	// Do not let the normal hot-reload path run AutoMigrate against an old
 	// point-backed schema. That schema must go through the authenticated
 	// structure-upgrade guide first; otherwise index creation can reference
@@ -214,13 +239,21 @@ func Reload(ctx context.Context) error {
 		return fmt.Errorf("%w before hot reload", ErrStructureUpgradeRequired)
 	}
 
-	// 用新配置打开并建表（内部已 Ping 校验连接）。
+	// Rebuilding against the same target DB: flush in-memory minute buckets first
+	// so openStore's hydration sees the complete recent window before cutover.
+	if current != nil && currentTarget == nextTarget {
+		if err := current.FlushAllHot(ctx); err != nil {
+			logger.Errorf("metricstore", "Failed to flush hot rollups before reload: %v", err)
+		}
+	}
+
+	// 用新配置打开并建表（内部已 Ping 校验连接，并自动回填未封存 coarse 桶）。
 	s, err := openStore(ctx, cfg)
 	if err != nil {
 		return err
 	}
 
-	activateStore(s, targetFingerprint(cfg), "reload")
+	activateStore(s, nextTarget, nextConn, "reload")
 	logger.Infof("metricstore", "Metric store reloaded successfully (driver=%s)", ResolveDriverFromConfig(cfg.Driver, cfg.DSN))
 	return nil
 }
@@ -253,5 +286,6 @@ func CloseStoreContext(ctx context.Context) error {
 		store = nil
 	}
 	storeFingerprint = ""
+	storeConnFingerprint = ""
 	return err
 }

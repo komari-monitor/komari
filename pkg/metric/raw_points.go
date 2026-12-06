@@ -764,7 +764,7 @@ func (s *Store) latestRollupBefore(ctx context.Context, metricName, entityID str
 	endMilli := end.UnixMilli()
 	var latest Point
 	found := false
-	for _, tier := range s.cfg.RollupPolicy.Tiers {
+	for _, tier := range s.rollupPolicy().Tiers {
 		var value float64
 		var timestamp int64
 		var rawTags, rawLabels any

@@ -90,11 +90,12 @@ func (s *Store) CompactMetric(ctx context.Context, metricName string, now time.T
 	return 0, tx.Commit()
 }
 
-// writeTierCascadeTx persists the durable minute tier. Coarser parents are
-// accumulated in memory and materialized only after their late-arrival grace.
-func (s *Store) writeTierCascadeTx(ctx context.Context, metricName string, policy RollupPolicy, minute map[rollupKey]*rollupBucket, tx *sql.Tx) (int, error) {
+// writeTierCascadeTx persists the durable minute tier and returns the merged
+// persisted minute buckets (combining any existing DB row for the same minute
+// when a process restarted mid-minute) so coarse parents receive complete data.
+func (s *Store) writeTierCascadeTx(ctx context.Context, metricName string, policy RollupPolicy, minute map[rollupKey]*rollupBucket, tx *sql.Tx) (int, map[rollupKey]*rollupBucket, error) {
 	if len(policy.Tiers) == 0 {
-		return 0, nil
+		return 0, nil, nil
 	}
 	return s.mergeRollupBucketsWithDictionaryTx(ctx, metricName, policy.Tiers[0].Interval, minute, newRollupDictionaryCache(), tx)
 }
@@ -147,7 +148,7 @@ func (s *Store) rebuildRollupBucketTx(ctx context.Context, metricName string, fi
 	if err != nil {
 		return nil, err
 	}
-	stored, err := scanStoredRollupsForMaintenance(rows, true, s.cfg.RollupPolicy.compression())
+	stored, err := scanStoredRollupsForMaintenance(rows, true, s.rollupPolicy().compression())
 	_ = rows.Close()
 	if err != nil {
 		return nil, err
@@ -155,7 +156,7 @@ func (s *Store) rebuildRollupBucketTx(ctx context.Context, metricName string, fi
 	if len(stored) == 0 {
 		return nil, nil
 	}
-	bucket := newRollupBucket(s.cfg.RollupPolicy.compression())
+	bucket := newRollupBucket(s.rollupPolicy().compression())
 	for _, row := range stored {
 		if bucket.count == 0 {
 			bucket.tagsHash, bucket.tagsJSON = row.bucketData.tagsHash, row.bucketData.tagsJSON
@@ -198,9 +199,9 @@ func buildCoarserBucketsFromDelta(delta map[rollupKey]*rollupBucket, interval ti
 	return out
 }
 
-func (s *Store) mergeRollupBucketsWithDictionaryTx(ctx context.Context, metricName string, interval time.Duration, buckets map[rollupKey]*rollupBucket, cache *rollupDictionaryCache, tx *sql.Tx) (int, error) {
+func (s *Store) mergeRollupBucketsWithDictionaryTx(ctx context.Context, metricName string, interval time.Duration, buckets map[rollupKey]*rollupBucket, cache *rollupDictionaryCache, tx *sql.Tx) (int, map[rollupKey]*rollupBucket, error) {
 	if len(buckets) == 0 {
-		return 0, nil
+		return 0, nil, nil
 	}
 	keys := make([]rollupKey, 0, len(buckets))
 	for key := range buckets {
@@ -210,8 +211,9 @@ func (s *Store) mergeRollupBucketsWithDictionaryTx(ctx context.Context, metricNa
 	// 批量读现有行并合并
 	existing, err := s.readRollupBucketsBatchTx(ctx, metricName, interval, keys, buckets, cache, tx)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
+	merged := make(map[rollupKey]*rollupBucket, len(keys))
 	rows := make([]normalizedRollupRow, 0, len(keys))
 	for _, key := range keys {
 		bucket := buckets[key]
@@ -220,17 +222,18 @@ func (s *Store) mergeRollupBucketsWithDictionaryTx(ctx context.Context, metricNa
 			old.mergeStored(bucket)
 			bucket = old
 		}
+		merged[key] = bucket
 		seriesID, err := cache.seriesID(ctx, s, tx, metricName, key, bucket.tagsJSON)
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		labelID, err := cache.labelID(ctx, s, tx, key.labelsHash, bucket.labelsJSON)
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		resolutionID, err := cache.resolutionID(ctx, s, tx, interval)
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		rows = append(rows, normalizedRollupRow{
 			seriesID: seriesID, resolutionID: resolutionID, labelID: labelID,
@@ -246,10 +249,10 @@ func (s *Store) mergeRollupBucketsWithDictionaryTx(ctx context.Context, metricNa
 			end = len(rows)
 		}
 		if err := s.upsertNormalizedRollupRowsTx(ctx, rows[start:end], tx); err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 	}
-	return len(keys), nil
+	return len(keys), merged, nil
 }
 
 // readRollupBucketsBatchTx 批量读出给定 keys 中已存在的行，按 key 返回。
@@ -330,7 +333,7 @@ func (s *Store) readRollupBucketsBatchTx(ctx context.Context, metricName string,
 					rows.Close()
 					return nil, err
 				}
-				d, err := digestFromRollup(count, min, max, digest, s.cfg.RollupPolicy.compression())
+				d, err := digestFromRollup(count, min, max, digest, s.rollupPolicy().compression())
 				if err != nil {
 					rows.Close()
 					return nil, err
@@ -347,7 +350,8 @@ func (s *Store) readRollupBucketsBatchTx(ctx context.Context, metricName string,
 // writeRollupBucketsTx is retained for package callers and tests. It uses the
 // same merge-safe path as normal sealed-minute writes.
 func (s *Store) writeRollupBucketsTx(ctx context.Context, metricName string, interval time.Duration, buckets map[rollupKey]*rollupBucket, tx *sql.Tx) (int, error) {
-	return s.mergeRollupBucketsWithDictionaryTx(ctx, metricName, interval, buckets, newRollupDictionaryCache(), tx)
+	n, _, err := s.mergeRollupBucketsWithDictionaryTx(ctx, metricName, interval, buckets, newRollupDictionaryCache(), tx)
+	return n, err
 }
 
 func (s *Store) readRollupBucketTx(ctx context.Context, metricName string, key rollupKey, interval time.Duration, tx *sql.Tx) (*rollupBucket, error) {
@@ -378,7 +382,7 @@ func (s *Store) readRollupBucketTx(ctx context.Context, metricName string, key r
 	if err != nil {
 		return nil, err
 	}
-	d, err := digestFromRollup(count, min, max, digest, s.cfg.RollupPolicy.compression())
+	d, err := digestFromRollup(count, min, max, digest, s.rollupPolicy().compression())
 	if err != nil {
 		return nil, err
 	}
@@ -402,12 +406,13 @@ func (s *Store) enforceMetricRetentionTx(ctx context.Context, metricName string,
 		return s.deleteRollupsForMetricTx(ctx, metricName, tx)
 	}
 	metricRetention := time.Duration(retentionDays) * 24 * time.Hour
-	policy := s.cfg.RollupPolicy.withMetricRetention(metricRetention)
+	basePolicy := s.rollupPolicy()
+	policy := basePolicy.withMetricRetention(metricRetention)
 	retained := make(map[time.Duration]time.Duration, len(policy.Tiers))
 	for _, tier := range policy.Tiers {
 		retained[tier.Interval] = tier.Retention
 	}
-	for _, tier := range s.cfg.RollupPolicy.Tiers {
+	for _, tier := range basePolicy.Tiers {
 		retention, keep := retained[tier.Interval]
 		if !keep {
 			if err := s.deleteRollupTierTx(ctx, metricName, tier.Interval, tx); err != nil {

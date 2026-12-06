@@ -37,6 +37,10 @@ type dialect interface {
 	blobType() string
 	renderSeriesDictionary(tables tables, indexName string, plan seriesDictionaryPlan) renderedSQL
 	renderRollupRead(tables tables, indexName string, plan rollupReadPlan) renderedSQL
+	// renderDeleteRollupsBatchSQL renders a bounded single-batch DELETE for
+	// metric_rollups using backend-native row limiting so retention never holds
+	// a multi-hundred-thousand-row transaction open.
+	renderDeleteRollupsBatchSQL(table, where string, limit int) string
 }
 
 // tables stores the physical table names used by a Store.
@@ -288,4 +292,16 @@ func (postgresDialect) jsonExtractEquals(column, key, placeholder string) string
 	// so a dot or hyphen in the key is harmless; only single quotes need SQL
 	// escaping.
 	return fmt.Sprintf("%s->>'%s' = %s", column, sqlSingleQuote(key), placeholder)
+}
+
+func (sqliteDialect) renderDeleteRollupsBatchSQL(table, where string, limit int) string {
+	return fmt.Sprintf("DELETE FROM %s WHERE rowid IN (SELECT rowid FROM %s WHERE %s LIMIT %d)", table, table, where, limit)
+}
+
+func (mysqlDialect) renderDeleteRollupsBatchSQL(table, where string, limit int) string {
+	return fmt.Sprintf("DELETE FROM %s WHERE %s LIMIT %d", table, where, limit)
+}
+
+func (postgresDialect) renderDeleteRollupsBatchSQL(table, where string, limit int) string {
+	return fmt.Sprintf("DELETE FROM %s WHERE ctid IN (SELECT ctid FROM %s WHERE %s LIMIT %d)", table, table, where, limit)
 }

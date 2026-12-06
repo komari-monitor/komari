@@ -61,6 +61,22 @@ func targetFingerprint(cfg *MetricStoreConfig) string {
 	return fmt.Sprintf("%s|%s", driver, dsn)
 }
 
+// connectionFingerprint identifies all connection- and schema-level settings.
+// When only rollup retention policies change (fingerprint unchanged), Reload
+// updates the live store in place without closing pools or dropping memory state.
+func connectionFingerprint(cfg *MetricStoreConfig) string {
+	driver := ResolveDriverFromConfig(cfg.Driver, cfg.DSN)
+	dsn := strings.TrimSpace(cfg.DSN)
+	prefix := cfg.TablePrefix
+	if prefix == "" {
+		prefix = "metric_"
+	}
+	if driver == metric.DriverSQLite {
+		return fmt.Sprintf("%s|%s|%s", driver, dsn, prefix)
+	}
+	return fmt.Sprintf("%s|%s|%s|%d|%d", driver, dsn, prefix, cfg.MaxOpenConns, cfg.MaxIdleConns)
+}
+
 // buildMetricConfig 根据 MetricStoreConfig 构造底层 metric.Config。
 // autoMigrate 控制是否在 Open 时自动建表：正式初始化/热加载时为 true，
 // 仅做连接测试时为 false（不写入 schema，避免对目标库产生副作用）。

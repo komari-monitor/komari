@@ -127,7 +127,7 @@ func (s *Store) seriesBatchDefined(ctx context.Context, query BatchSeriesQuery, 
 	for _, spec := range query.Specs {
 		values := make(map[Aggregation][]AggregatePoint, len(spec.Aggregations))
 		accumulator := &metricSeriesAccumulator{
-			spec: spec, compression: s.cfg.RollupPolicy.compression(), states: &states,
+			spec: spec, compression: s.rollupPolicy().compression(), states: &states,
 			includeSeriesIdentity: query.IncludeSeriesIdentity,
 			groups:                make(map[rollupKey]*rollupAggregateState), rateGroups: make(map[rollupKey]*rollupAggregateState),
 		}
@@ -145,7 +145,7 @@ func (s *Store) seriesBatchDefined(ctx context.Context, query BatchSeriesQuery, 
 		result.Values[spec.MetricName] = values
 		accumulators[spec.MetricName] = accumulator
 
-		policy := s.cfg.RollupPolicy
+		policy := s.rollupPolicy()
 		if definition, ok := definitions[spec.MetricName]; ok {
 			if definition.RetentionDays <= 0 {
 				continue
@@ -491,7 +491,7 @@ func (s *Store) scanCoarseRollupGroup(query BatchSeriesQuery, group *batchSeries
 		if !matched {
 			continue
 		}
-		summary := newRollupBucketWithDigest(s.cfg.RollupPolicy.compression(), group.key.needDigest)
+		summary := newRollupBucketWithDigest(s.rollupPolicy().compression(), group.key.needDigest)
 		for _, childKey := range childKeys {
 			child := parent.children[childKey]
 			mergeRollupValues(summary, child.count, child.sum, child.sumSq, child.min, child.max, child.firstVal, child.firstTS, child.lastVal, child.lastTS, child.digest, group.key.needDigest)

@@ -25,7 +25,7 @@ type hotRollup struct {
 
 func (s *Store) writePreparedHotRollups(ctx context.Context, prepared []preparedMetricPoint, now time.Time, rebuild map[hotRollupKey]struct{}) error {
 	minuteMillis := time.Minute.Milliseconds()
-	compression := s.cfg.RollupPolicy.compression()
+	compression := s.rollupPolicy().compression()
 	if len(rebuild) > 0 {
 		s.rollupViewMu.Lock()
 		defer s.rollupViewMu.Unlock()
@@ -216,6 +216,7 @@ func (s *Store) restoreHotRollups(closed []hotRollup) {
 func (s *Store) persistHotRollups(ctx context.Context, closed []hotRollup, now time.Time) error {
 	type metricBuckets struct {
 		merge   map[rollupKey]*rollupBucket
+		merged  map[rollupKey]*rollupBucket
 		replace map[rollupKey]*rollupBucket
 		policy  RollupPolicy
 	}
@@ -250,9 +251,11 @@ func (s *Store) persistHotRollups(ctx context.Context, closed []hotRollup, now t
 			return err
 		}
 		buckets.policy = policy
-		if _, err := s.writeTierCascadeTx(ctx, name, policy, buckets.merge, tx); err != nil {
+		_, merged, err := s.writeTierCascadeTx(ctx, name, policy, buckets.merge, tx)
+		if err != nil {
 			return err
 		}
+		buckets.merged = merged
 		if err := s.replaceMinuteRollupsTx(ctx, name, policy, buckets.replace, tx); err != nil {
 			return err
 		}
@@ -263,7 +266,11 @@ func (s *Store) persistHotRollups(ctx context.Context, closed []hotRollup, now t
 	for _, name := range names {
 		buckets := byMetric[name]
 		minute := make(map[rollupKey]*rollupBucket, len(buckets.merge)+len(buckets.replace))
-		for key, bucket := range buckets.merge {
+		sourceMerge := buckets.merged
+		if len(sourceMerge) == 0 {
+			sourceMerge = buckets.merge
+		}
+		for key, bucket := range sourceMerge {
 			minute[key] = bucket
 		}
 		for key, bucket := range buckets.replace {
