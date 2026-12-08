@@ -11,6 +11,7 @@ import (
 	runtimepprof "runtime/pprof"
 	"runtime/trace"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,7 +24,9 @@ const (
 	defaultPprofDurationSeconds = 10
 	minPprofDurationSeconds     = 1
 	maxPprofDurationSeconds     = 30
-	maxPprofPreviewBytes        = 1 << 20
+	maxPprofPreviewBytes        = 256 << 10
+	maxPprofSummaryBytes        = 64 << 10
+	maxPprofSummaryEntries      = 30
 )
 
 var (
@@ -209,13 +212,168 @@ func downloadPprofTarget(c *gin.Context, target pprofTarget) {
 }
 
 func previewPprofTarget(c *gin.Context, target pprofTarget) {
-	buffer := &pprofPreviewBuffer{limit: maxPprofPreviewBytes}
-	if err := collectPprof(c.Request.Context(), target, buffer, 1); err != nil {
+	previewPprofTargetWithLimit(c, target, maxPprofPreviewBytes)
+}
+
+func previewPprofTargetWithLimit(c *gin.Context, target pprofTarget, limit int) {
+	if limit <= 0 {
+		limit = maxPprofPreviewBytes
+	}
+	buffer := &pprofPreviewBuffer{limit: limit}
+	err := collectPprof(c.Request.Context(), target, buffer, 1)
+	if err != nil {
+		if errors.Is(err, errPprofPreviewTooLarge) {
+			summary := buildTruncatedPprofSummary(target.Name, buffer.Bytes(), limit)
+			preparePprofResponse(c, pprofFilename(target), 1)
+			c.Header("X-Pprof-Truncated", "true")
+			c.Header("X-Pprof-Preview-Mode", "summary")
+			c.Data(http.StatusOK, "text/plain; charset=utf-8", summary)
+			return
+		}
 		respondPprofCollectionError(c, err)
 		return
 	}
 	preparePprofResponse(c, pprofFilename(target), 1)
 	c.Data(http.StatusOK, "text/plain; charset=utf-8", buffer.Bytes())
+}
+
+type trimmedPprofBody struct {
+	body      string
+	entries   int
+	truncated bool
+}
+
+func trimCapturedPprofText(raw string, budgetBytes, maxEntries int) trimmedPprofBody {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	if budgetBytes <= 0 {
+		budgetBytes = maxPprofSummaryBytes
+	}
+	if maxEntries <= 0 {
+		maxEntries = maxPprofSummaryEntries
+	}
+
+	// Only complete blocks before the final "\n\n" are kept so entries are never split mid-stack.
+	lastBlockEnd := strings.LastIndex(normalized, "\n\n")
+	if lastBlockEnd < 0 {
+		clipped := normalized
+		if len(clipped) > budgetBytes {
+			clipped = clipped[:budgetBytes]
+		}
+		if lastNL := strings.LastIndexByte(clipped, '\n'); lastNL > 0 {
+			clipped = clipped[:lastNL]
+		}
+		clipped = strings.TrimRight(clipped, "\n")
+		entries := 0
+		if clipped != "" {
+			entries = 1
+		}
+		return trimmedPprofBody{
+			body:      clipped,
+			entries:   entries,
+			truncated: true,
+		}
+	}
+
+	blocks := strings.Split(normalized[:lastBlockEnd], "\n\n")
+	var kept []string
+	usedBytes := 0
+	for _, blk := range blocks {
+		blk = strings.TrimSpace(blk)
+		if blk == "" {
+			continue
+		}
+		if len(kept) >= maxEntries {
+			break
+		}
+		addition := len(blk)
+		if len(kept) > 0 {
+			addition += 2 // "\n\n"
+		}
+		if usedBytes+addition > budgetBytes {
+			if len(kept) == 0 {
+				clipped := blk
+				if len(clipped) > budgetBytes {
+					clipped = clipped[:budgetBytes]
+					if lastNL := strings.LastIndexByte(clipped, '\n'); lastNL > 0 {
+						clipped = clipped[:lastNL]
+					}
+				}
+				kept = append(kept, strings.TrimRight(clipped, "\n"))
+			}
+			break
+		}
+		kept = append(kept, blk)
+		usedBytes += addition
+	}
+
+	return trimmedPprofBody{
+		body:      strings.Join(kept, "\n\n"),
+		entries:   len(kept),
+		truncated: true,
+	}
+}
+
+func buildTruncatedPprofSummary(profileName string, captured []byte, previewLimit int) []byte {
+	var b strings.Builder
+	samples := 0
+	if p := runtimepprof.Lookup(profileName); p != nil {
+		samples = p.Count()
+	}
+	trimmed := trimCapturedPprofText(string(captured), maxPprofSummaryBytes, maxPprofSummaryEntries)
+
+	fmt.Fprintf(&b, "# Komari pprof Summary (profile=%s, preview_limit=%s, shown_entries=%d",
+		profileName, formatPprofBytes(uint64(previewLimit)), trimmed.entries)
+	if samples > 0 {
+		fmt.Fprintf(&b, ", total_samples=%d", samples)
+	}
+	b.WriteString(")\n")
+
+	if profileName == "heap" || profileName == "allocs" {
+		var mem runtime.MemStats
+		runtime.ReadMemStats(&mem)
+		fmt.Fprintf(&b, "# Runtime: Goroutines=%d, HeapAlloc=%s, HeapInuse=%s, HeapIdle=%s, HeapReleased=%s, HeapObjects=%d, StackInuse=%s, Sys=%s, NextGC=%s, NumGC=%d, GCCPUFraction=%.4f\n",
+			runtime.NumGoroutine(),
+			formatPprofBytes(mem.HeapAlloc),
+			formatPprofBytes(mem.HeapInuse),
+			formatPprofBytes(mem.HeapIdle),
+			formatPprofBytes(mem.HeapReleased),
+			mem.HeapObjects,
+			formatPprofBytes(mem.StackInuse),
+			formatPprofBytes(mem.Sys),
+			formatPprofBytes(mem.NextGC),
+			mem.NumGC,
+			mem.GCCPUFraction,
+		)
+	} else {
+		fmt.Fprintf(&b, "# Runtime: Goroutines=%d\n", runtime.NumGoroutine())
+	}
+	b.WriteString("# Note: Text output exceeded the preview limit; showing top complete entries. Download the .pprof file for full offline analysis.\n\n")
+	if trimmed.body != "" {
+		b.WriteString(trimmed.body)
+		b.WriteByte('\n')
+		if trimmed.truncated {
+			b.WriteString("\n... (truncated; download full .pprof file for remaining entries)\n")
+		}
+	}
+	return []byte(b.String())
+}
+
+func formatPprofBytes(size uint64) string {
+	const (
+		kib = 1024
+		mib = 1024 * kib
+		gib = 1024 * mib
+	)
+	switch {
+	case size >= gib:
+		return fmt.Sprintf("%.2f GiB", float64(size)/float64(gib))
+	case size >= mib:
+		return fmt.Sprintf("%.2f MiB", float64(size)/float64(mib))
+	case size >= kib:
+		return fmt.Sprintf("%.2f KiB", float64(size)/float64(kib))
+	default:
+		return fmt.Sprintf("%d B", size)
+	}
 }
 
 func collectPprof(ctx context.Context, target pprofTarget, writer io.Writer, debug int) error {
