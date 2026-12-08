@@ -19,8 +19,8 @@ const principalContextKey = "principal"
 // 识别优先级与历史 IdentityMiddleware 一致:API Key > Session > Client Token > 匿名。
 func IdentifyPrincipal(c *gin.Context) *rpc.Principal {
 	// 1. API Key(Authorization: Bearer <key>)
-	if isApiKeyValid(c.GetHeader("Authorization")) {
-		return rpc.NewAPIKeyPrincipal()
+	if keyInfo, ok := accounts.AuthenticateAPIKey(c.GetHeader("Authorization"), c.ClientIP(), true); ok {
+		return rpc.NewScopedAPIKeyPrincipal(keyInfo.ID, keyInfo.Name, keyInfo.Scopes)
 	}
 
 	// 2. Session(管理员用户)

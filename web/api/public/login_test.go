@@ -7,9 +7,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/accounts"
+	"github.com/pquerna/otp/totp"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -137,4 +139,92 @@ func TestSessionCookieSecureFollowsRequestScheme(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLoginWith2FAAndRecoveryCode(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	user, err := accounts.CreateAccount("2fa-login-user", "Strong-password1")
+	assert.NoError(t, err)
+	t.Cleanup(func() {
+		_ = accounts.DeleteAccountByUsername("2fa-login-user")
+		_ = accounts.DeleteAllSessions()
+	})
+
+	setup, err := accounts.Start2FASetup(user.UUID)
+	assert.NoError(t, err)
+	code, err := totp.GenerateCode(setup.Secret, time.Now().UTC())
+	assert.NoError(t, err)
+	recoveryCodes, err := accounts.Confirm2FASetup(user.UUID, setup.SetupToken, code)
+	assert.NoError(t, err)
+
+	router := gin.New()
+	router.POST("/login", Login)
+
+	doLogin := func(payload map[string]any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/login", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		return w
+	}
+
+	// Step 1: password only -> 401 with requires_2fa=true
+	w1 := doLogin(map[string]any{"username": "2fa-login-user", "password": "Strong-password1"})
+	assert.Equal(t, http.StatusUnauthorized, w1.Code)
+	var body1 map[string]any
+	assert.NoError(t, json.Unmarshal(w1.Body.Bytes(), &body1))
+	assert.Equal(t, "2FA code is required", body1["message"])
+	assert.Equal(t, true, body1["requires_2fa"])
+
+	// Step 2: replaying the exact setup TOTP code in the same step fails
+	wReplay := doLogin(map[string]any{"username": "2fa-login-user", "password": "Strong-password1", "2fa_code": code})
+	assert.Equal(t, http.StatusUnauthorized, wReplay.Code)
+
+	// Step 3: recovery code succeeds and returns remaining count
+	wRec := doLogin(map[string]any{"username": "2fa-login-user", "password": "Strong-password1", "recovery_code": recoveryCodes[0]})
+	assert.Equal(t, http.StatusOK, wRec.Code)
+	var bodyRec map[string]any
+	assert.NoError(t, json.Unmarshal(wRec.Body.Bytes(), &bodyRec))
+	dataRec := bodyRec["data"].(map[string]any)
+	assert.Equal(t, true, dataRec["recovery_code_used"])
+	assert.Equal(t, float64(len(recoveryCodes)-1), dataRec["recovery_codes_remaining"])
+}
+
+func TestLoginRateLimiting(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	accounts.ResetAllSecurityRateLimits()
+	_, err := accounts.CreateAccount("ratelimit-user", "Correct-Password1")
+	assert.NoError(t, err)
+	t.Cleanup(func() {
+		accounts.ResetAllSecurityRateLimits()
+		_ = accounts.DeleteAccountByUsername("ratelimit-user")
+		_ = accounts.DeleteAllSessions()
+	})
+
+	router := gin.New()
+	router.POST("/login", Login)
+
+	doReq := func(password string) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(map[string]any{
+			"username": "ratelimit-user",
+			"password": password,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/login", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = "198.51.100.42:34567"
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		return w
+	}
+
+	for i := 0; i < 8; i++ {
+		w := doReq("wrong-password")
+		assert.Equal(t, http.StatusUnauthorized, w.Code)
+	}
+
+	// 9th attempt must be blocked with 429 + Retry-After even with the right password
+	blocked := doReq("Correct-Password1")
+	assert.Equal(t, http.StatusTooManyRequests, blocked.Code)
+	assert.NotEmpty(t, blocked.Header().Get("Retry-After"))
 }

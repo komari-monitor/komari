@@ -31,11 +31,15 @@ func TestMain(m *testing.M) {
 // test observes only the credentials it creates.
 func resetIdentityState(t *testing.T) {
 	t.Helper()
+	accounts.ResetAllSecurityRateLimits()
+	accounts.RevokeAllStepUps()
 	db := dbcore.GetDBInstance()
 	for _, model := range []any{
 		&models.User{},
 		&models.Session{},
 		&models.Client{},
+		&models.TwoFactorRecoveryCode{},
+		&models.APIKey{},
 	} {
 		if err := db.Where("1 = 1").Delete(model).Error; err != nil {
 			t.Fatalf("reset %T: %v", model, err)
@@ -46,7 +50,13 @@ func resetIdentityState(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		db := dbcore.GetDBInstance()
-		for _, model := range []any{&models.User{}, &models.Session{}, &models.Client{}} {
+		for _, model := range []any{
+			&models.User{},
+			&models.Session{},
+			&models.Client{},
+			&models.TwoFactorRecoveryCode{},
+			&models.APIKey{},
+		} {
 			_ = db.Where("1 = 1").Delete(model).Error
 		}
 	})
@@ -362,5 +372,60 @@ func TestRequireRoleRejectsAndAllows(t *testing.T) {
 				t.Fatalf("status = %d, want %d", recorder.Code, tt.wantStatus)
 			}
 		})
+	}
+}
+
+func TestIdentifyPrincipalWithDBAPIKeyAndScopeMiddleware(t *testing.T) {
+	resetIdentityState(t)
+	user, err := accounts.CreateAccount("scoped-owner", "Strong-password1")
+	if err != nil {
+		t.Fatalf("create account: %v", err)
+	}
+	created, rawSecret, err := accounts.CreateAPIKey(accounts.CreateAPIKeyInput{
+		UserUUID: user.UUID,
+		Name:     "Nodes Reader",
+		Scopes:   []string{rpc.ScopeNodesRead},
+	})
+	if err != nil {
+		t.Fatalf("create api key: %v", err)
+	}
+
+	c := newIdentityRequest(t, func(r *http.Request) {
+		r.Header.Set("Authorization", "Bearer "+rawSecret)
+	})
+	p := IdentifyPrincipal(c)
+	if p.Type != rpc.PrincipalAPIKey || p.APIKeyID != created.ID || p.APIKeyName != "Nodes Reader" {
+		t.Fatalf("unexpected principal: %+v", p)
+	}
+
+	runWithPrincipal := func(principal *rpc.Principal, mw gin.HandlerFunc) int {
+		gin.SetMode(gin.TestMode)
+		router := gin.New()
+		router.Use(func(ctx *gin.Context) {
+			SetPrincipal(ctx, principal)
+			ctx.Next()
+		})
+		router.Use(mw)
+		router.GET("/test", func(ctx *gin.Context) { ctx.Status(http.StatusOK) })
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/test", nil))
+		return rec.Code
+	}
+
+	if code := runWithPrincipal(p, RequireScope(rpc.ScopeNodesRead)); code != http.StatusOK {
+		t.Fatalf("RequireScope(nodes:read) = %d, want 200", code)
+	}
+	if code := runWithPrincipal(p, RequireScope(rpc.ScopeSystemWrite)); code != http.StatusForbidden {
+		t.Fatalf("RequireScope(system:write) = %d, want 403", code)
+	}
+	if code := runWithPrincipal(p, RequireUserSession()); code != http.StatusForbidden {
+		t.Fatalf("RequireUserSession(api_key) = %d, want 403", code)
+	}
+	userP := rpc.NewUserPrincipal(user.UUID)
+	if code := runWithPrincipal(userP, RequireScope(rpc.ScopeSystemWrite)); code != http.StatusOK {
+		t.Fatalf("RequireScope(user) = %d, want 200", code)
+	}
+	if code := runWithPrincipal(userP, RequireUserSession()); code != http.StatusOK {
+		t.Fatalf("RequireUserSession(user) = %d, want 200", code)
 	}
 }

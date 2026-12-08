@@ -24,12 +24,20 @@ func TestMain(m *testing.M) {
 func resetAccountsState(t *testing.T) {
 	t.Helper()
 	clear := func() {
+		ResetAllSecurityRateLimits()
+		RevokeAllStepUps()
 		db := dbcore.GetDBInstance()
 		if err := db.Where("1 = 1").Delete(&models.User{}).Error; err != nil {
 			t.Fatalf("clear users: %v", err)
 		}
 		if err := db.Where("1 = 1").Delete(&models.Session{}).Error; err != nil {
 			t.Fatalf("clear sessions: %v", err)
+		}
+		if err := db.Where("1 = 1").Delete(&models.TwoFactorRecoveryCode{}).Error; err != nil {
+			t.Fatalf("clear recovery codes: %v", err)
+		}
+		if err := db.Where("1 = 1").Delete(&models.APIKey{}).Error; err != nil {
+			t.Fatalf("clear api keys: %v", err)
 		}
 	}
 	clear()

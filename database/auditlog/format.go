@@ -287,6 +287,9 @@ func IsSensitiveKey(key string) bool {
 		"passphrase",
 		"bearer",
 		"2fa_code",
+		"recovery_code",
+		"setup_token",
+		"key_hash",
 	}
 	for _, needle := range sensitiveTokens {
 		if strings.Contains(k, needle) {

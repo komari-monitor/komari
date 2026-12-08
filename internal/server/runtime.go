@@ -105,6 +105,7 @@ func (a *App) BuildRouter() error {
 		logger.ErrorArgs("server", "Failed to load some plugins:", err)
 	}
 	a.addCleanup("plugins", func(context.Context) error { return plugin.CloseAll() })
+	a.addCleanup("apikeys-usage", func(ctx context.Context) error { return accounts.FlushAPIKeyUsage(ctx) })
 
 	a.registerReloadHandlers(cors)
 	a.reload.Start()
@@ -199,6 +200,13 @@ func registerScheduledWork() {
 	}
 	if err := scheduler.AddFunc("records:cleanup", "@every 30m", cleanupScheduledData); err != nil {
 		logger.ErrorArgs("server", "Failed to add cleanup scheduled task:", err)
+	}
+	if err := scheduler.AddContextFunc("apikeys:flush", "@every 1m", true, func(ctx context.Context) {
+		if err := accounts.FlushAPIKeyUsage(ctx); err != nil {
+			logger.Errorf("server", "Failed to flush API key usage: %v", err)
+		}
+	}); err != nil {
+		logger.ErrorArgs("server", "Failed to add API key usage flush task:", err)
 	}
 	if err := scheduler.AddContextFunc("metrics:compact", "@every 5m", true, compactMetricStore); err != nil {
 		logger.ErrorArgs("server", "Failed to add metric compact scheduled task:", err)

@@ -28,6 +28,12 @@ type Principal struct {
 	ClientUUID string
 	// IsAPIKey 是否为 API Key 调用(快速判定,等价于 Type==PrincipalAPIKey)
 	IsAPIKey bool
+	// APIKeyID API Key 唯一标识(PrincipalAPIKey 时存在)
+	APIKeyID string
+	// APIKeyName API Key 名称(PrincipalAPIKey 时存在)
+	APIKeyName string
+	// APIKeyScopes API Key 授权范围(PrincipalAPIKey 时存在)
+	APIKeyScopes []string
 	// Roles 角色/能力集。默认由 Type 推导:
 	//   - PrincipalAnonymous → [RoleGuest]
 	//   - PrincipalAgent → [RoleClient]
@@ -62,12 +68,52 @@ func NewUserPrincipal(userUUID string) *Principal {
 	}
 }
 
-// NewAPIKeyPrincipal 创建 API Key 调用主体
+// NewAPIKeyPrincipal 创建完全权限的 API Key 调用主体（兼容旧调用）
 func NewAPIKeyPrincipal() *Principal {
 	return &Principal{
-		Type:     PrincipalAPIKey,
-		IsAPIKey: true,
-		Roles:    []string{RoleAdmin},
+		Type:         PrincipalAPIKey,
+		IsAPIKey:     true,
+		APIKeyID:     "00000000-0000-0000-0000-000000000000",
+		APIKeyName:   "Legacy API Key",
+		APIKeyScopes: []string{ScopeFullAdmin},
+		Roles:        []string{RoleAdmin},
+	}
+}
+
+// NewScopedAPIKeyPrincipal 创建携带明确作用域的 API Key 调用主体
+func NewScopedAPIKeyPrincipal(id, name string, scopes []string) *Principal {
+	copied := make([]string, len(scopes))
+	copy(copied, scopes)
+	return &Principal{
+		Type:         PrincipalAPIKey,
+		IsAPIKey:     true,
+		APIKeyID:     id,
+		APIKeyName:   name,
+		APIKeyScopes: copied,
+		Roles:        []string{RoleAdmin},
+	}
+}
+
+// HasScope 判断调用主体是否持有指定权限范围
+func (p *Principal) HasScope(required string) bool {
+	if p == nil {
+		return false
+	}
+	switch p.Type {
+	case PrincipalUser:
+		return true
+	case PrincipalAPIKey:
+		if required == "" {
+			return true
+		}
+		for _, granted := range p.APIKeyScopes {
+			if ScopeGrants(granted, required) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
 	}
 }
 

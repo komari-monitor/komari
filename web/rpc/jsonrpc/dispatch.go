@@ -49,7 +49,9 @@ func Dispatch(ctx context.Context, meta *rpc.ContextMeta, req *rpc.JsonRpcReques
 
 	// 命名空间权限校验:基于 Principal 的能力集(集合成员语义)。
 	if !rpc.CheckPrincipal(meta.Principal, req.Method) {
-
+		if meta.Principal != nil && meta.Principal.IsAPIKey && rpc.RequiredRole(req.Method) == rpc.RoleAdmin {
+			return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, "Permission denied: API key lacks required scope ("+rpc.RequiredScope(req.Method)+")", nil)
+		}
 		return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, "Permission denied", nil)
 	}
 

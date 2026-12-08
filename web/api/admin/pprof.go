@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/api"
 )
 
@@ -100,7 +101,7 @@ var runtimeProfileNames = []string{
 // of net/http/pprof, which would register unauthenticated /debug/pprof routes
 // on http.DefaultServeMux as a package side effect.
 func RegisterPprofRoutes(group *gin.RouterGroup) {
-	pprofGroup := group.Group("/pprof")
+	pprofGroup := group.Group("/pprof", api.RequireScope(rpc.ScopeSystemRead))
 	pprofGroup.GET("/summary", pprofSummaryHandler)
 	pprofGroup.GET("/profile", downloadCPUProfile)
 	pprofGroup.GET("/trace", downloadTrace)

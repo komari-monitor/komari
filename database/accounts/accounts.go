@@ -2,6 +2,7 @@ package accounts
 
 import (
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"fmt"
 	"time"
@@ -14,15 +15,19 @@ import (
 
 const constantSalt = "06Wm4Jv1Hkxx"
 
+var dummyPasswordHash = hashPasswd("komari-constant-time-dummy-password")
+
 // CheckPassword 检查密码，正确时返回用户 UUID 和 true
 func CheckPassword(username, passwd string) (uuid string, ok bool) {
+	candidate := hashPasswd(passwd)
 	db := dbcore.GetDBInstance()
 	var user models.User
 	result := db.Where("username = ?", username).First(&user)
 	if result.Error != nil {
+		_ = subtle.ConstantTimeCompare([]byte(candidate), []byte(dummyPasswordHash))
 		return "", false
 	}
-	if hashPasswd(passwd) != user.Passwd {
+	if subtle.ConstantTimeCompare([]byte(candidate), []byte(user.Passwd)) != 1 {
 		return "", false
 	}
 	return user.UUID, true

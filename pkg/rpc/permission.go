@@ -195,6 +195,12 @@ func CheckPrincipal(p *Principal, method string) bool {
 	if min == RoleGuest {
 		return true // 公共基线,所有主体可访问
 	}
-	return p.HasRole(min)
+	if !p.HasRole(min) {
+		return false
+	}
+	if p.IsAPIKey && min == RoleAdmin {
+		return p.HasScope(RequiredScope(method))
+	}
+	return true
 }
 

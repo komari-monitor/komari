@@ -57,9 +57,17 @@ func TestAdminRoutesAreRegistered(t *testing.T) {
 		{http.MethodPost, "/api/admin/upload/chunk"},
 		{http.MethodPost, "/api/admin/upload/merge"},
 		{http.MethodPost, "/api/admin/upload/cancel"},
+		{http.MethodGet, "/api/admin/2fa/status"},
+		{http.MethodPost, "/api/admin/2fa/setup"},
 		{http.MethodGet, "/api/admin/2fa/generate"},
 		{http.MethodPost, "/api/admin/2fa/enable"},
+		{http.MethodPost, "/api/admin/2fa/recovery-codes/regenerate"},
 		{http.MethodPost, "/api/admin/2fa/disable"},
+		{http.MethodGet, "/api/admin/api-keys"},
+		{http.MethodPost, "/api/admin/api-keys"},
+		{http.MethodPatch, "/api/admin/api-keys/:id"},
+		{http.MethodPost, "/api/admin/api-keys/:id/rotate"},
+		{http.MethodDelete, "/api/admin/api-keys/:id"},
 		{http.MethodPost, "/api/admin/session/remove/all"},
 		{http.MethodGet, "/api/admin/download/backup"},
 	}
@@ -165,6 +173,9 @@ func TestSensitiveRoutesExist(t *testing.T) {
 	for _, want := range []routeKey{
 		{http.MethodPost, "/api/admin/task/exec"},
 		{http.MethodPost, "/api/admin/2fa/disable"},
+		{http.MethodPost, "/api/admin/2fa/recovery-codes/regenerate"},
+		{http.MethodPost, "/api/admin/api-keys"},
+		{http.MethodPost, "/api/admin/api-keys/:id/rotate"},
 	} {
 		if !routes[want] {
 			t.Errorf("sensitive route %s %s is missing", want.method, want.path)

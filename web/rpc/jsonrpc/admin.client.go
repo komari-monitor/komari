@@ -76,6 +76,9 @@ func init() {
 func auditActor(ctx context.Context) (uuid, ip string) {
 	if meta := rpc.MetaFromContext(ctx); meta != nil {
 		uuid = meta.UserUUID
+		if uuid == "" && meta.Principal != nil && meta.Principal.IsAPIKey {
+			uuid = meta.Principal.APIKeyID
+		}
 		ip = meta.RemoteIP
 	}
 	return uuid, ip

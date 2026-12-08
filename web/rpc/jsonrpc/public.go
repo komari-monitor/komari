@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/komari-monitor/komari/database"
+	"github.com/komari-monitor/komari/database/accounts"
 	"github.com/komari-monitor/komari/database/clients"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
@@ -95,14 +96,21 @@ func publicGetMe(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcE
 		return guest, nil
 	}
 	u := meta.User
-	return map[string]any{
-		"username":    u.Username,
-		"logged_in":   true,
-		"uuid":        u.UUID,
-		"sso_type":    u.SSOType,
-		"sso_id":      u.SSOID,
-		"2fa_enabled": u.TwoFactor != "",
-	}, nil
+	resp := map[string]any{
+		"username":       u.Username,
+		"logged_in":      true,
+		"uuid":           u.UUID,
+		"sso_type":       u.SSOType,
+		"sso_id":         u.SSOID,
+		"2fa_enabled":    u.TwoFactor != "",
+		"2fa_enabled_at": u.TwoFactorEnabledAt,
+	}
+	if u.TwoFactor != "" && meta.SessionToken != "" {
+		if exp, ok := accounts.GetStepUpExpiry(meta.SessionToken, u.UUID, meta.RemoteIP); ok {
+			resp["step_up_expires_at"] = exp
+		}
+	}
+	return resp, nil
 }
 
 func publicGetClientRecentRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {

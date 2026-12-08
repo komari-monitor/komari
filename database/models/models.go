@@ -46,15 +46,18 @@ type Client struct {
 
 // User represents an authenticated user
 type User struct {
-	UUID      string    `json:"uuid,omitempty" gorm:"type:varchar(36);primaryKey"`
-	Username  string    `json:"username" gorm:"type:varchar(50);unique;not null"`
-	Passwd    string    `json:"passwd,omitempty" gorm:"type:varchar(255);not null"` // Hashed password
-	SSOType   string    `json:"sso_type" gorm:"type:varchar(20)"`                   // e.g., "github", "google"
-	SSOID     string    `json:"sso_id" gorm:"type:varchar(100)"`                    // OAuth provider's user ID
-	TwoFactor string    `json:"two_factor,omitempty" gorm:"type:varchar(255)"`      // 2FA secret
-	Sessions  []Session `json:"sessions,omitempty" gorm:"foreignKey:UUID;references:UUID;constraint:OnDelete:CASCADE,OnUpdate:CASCADE"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	UUID                string     `json:"uuid,omitempty" gorm:"type:varchar(36);primaryKey"`
+	Username            string     `json:"username" gorm:"type:varchar(50);unique;not null"`
+	Passwd              string     `json:"passwd,omitempty" gorm:"type:varchar(255);not null"` // Hashed password
+	SSOType             string     `json:"sso_type" gorm:"type:varchar(20)"`                   // e.g., "github", "google"
+	SSOID               string     `json:"sso_id" gorm:"type:varchar(100)"`                    // OAuth provider's user ID
+	TwoFactor           string     `json:"two_factor,omitempty" gorm:"type:varchar(255)"`      // 2FA secret
+	TwoFactorEnabledAt  *time.Time `json:"two_factor_enabled_at,omitempty" gorm:"type:timestamp"`
+	TwoFactorLastUsedAt *time.Time `json:"two_factor_last_used_at,omitempty" gorm:"type:timestamp"`
+	TwoFactorLastStep   int64      `json:"-" gorm:"default:0"`
+	Sessions            []Session  `json:"sessions,omitempty" gorm:"foreignKey:UUID;references:UUID;constraint:OnDelete:CASCADE,OnUpdate:CASCADE"`
+	CreatedAt           time.Time  `json:"created_at"`
+	UpdatedAt           time.Time  `json:"updated_at"`
 }
 
 // Session manages user sessions

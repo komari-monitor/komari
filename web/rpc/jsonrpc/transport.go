@@ -2,6 +2,7 @@ package jsonrpc
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -54,8 +55,17 @@ func dispatchWithSensitive(ctx context.Context, c *gin.Context, meta *rpc.Contex
 		if code == "" && c != nil {
 			code = headerOrQueryTwoFACode(c)
 		}
-		if err := api.VerifySensitive2FACore(meta.Principal.UserUUID, code, meta.Principal.IsAPIKey); err != nil {
-			return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, err.Error(), nil)
+		if code != "" || meta.Principal.IsAPIKey || meta.SessionToken == "" {
+			if err := api.VerifySensitive2FACore(meta.Principal.UserUUID, code, meta.Principal.IsAPIKey); err != nil {
+				return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, err.Error(), nil)
+			}
+			if code != "" && !meta.Principal.IsAPIKey && meta.SessionToken != "" {
+				accounts.GrantStepUp(meta.SessionToken, meta.Principal.UserUUID, meta.RemoteIP)
+			}
+		} else if _, ok := accounts.GetStepUpExpiry(meta.SessionToken, meta.Principal.UserUUID, meta.RemoteIP); !ok {
+			if err := api.VerifySensitive2FACore(meta.Principal.UserUUID, "", false); err != nil {
+				return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, err.Error(), nil)
+			}
 		}
 	}
 	return Dispatch(ctx, meta, req)
@@ -197,7 +207,7 @@ func hasTempShareAccess(c *gin.Context) bool {
 		return false
 	}
 	allowKey, err := config.GetAs[string]("tempory_share_token", "")
-	if err != nil || allowKey == "" || tempKey != allowKey {
+	if err != nil || allowKey == "" || len(tempKey) != len(allowKey) || subtle.ConstantTimeCompare([]byte(tempKey), []byte(allowKey)) != 1 {
 		return false
 	}
 	return expireAt >= time.Now().Unix()

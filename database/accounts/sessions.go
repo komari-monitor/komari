@@ -84,13 +84,32 @@ func GetUserBySession(session string) (models.User, error) {
 
 // DeleteSession 删除指定会话
 func DeleteSession(session string) error {
+	RevokeStepUpBySession(session)
 	db := dbcore.GetDBInstance()
 	return db.Where("session = ?", session).Delete(&models.Session{}).Error
 }
 
 func DeleteAllSessions() error {
+	RevokeAllStepUps()
 	db := dbcore.GetDBInstance()
 	return db.Where("1 = 1").Delete(&models.Session{}).Error
+}
+
+// DeleteOtherSessions revokes all sessions belonging to userUUID except keepSession.
+func DeleteOtherSessions(userUUID, keepSession string) error {
+	if userUUID == "" {
+		return nil
+	}
+	db := dbcore.GetDBInstance()
+	q := db.Where("uuid = ?", userUUID)
+	if keepSession != "" {
+		q = q.Where("session != ?", keepSession)
+	}
+	if err := q.Delete(&models.Session{}).Error; err != nil {
+		return err
+	}
+	RevokeOtherStepUpsForUser(userUUID, keepSession)
+	return nil
 }
 
 func UpdateLatest(session, useragent, ip string) error {

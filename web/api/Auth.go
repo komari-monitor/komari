@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -33,10 +34,10 @@ func IdentityMiddleware() gin.HandlerFunc {
 		c.Set("role", p.PrimaryRole())
 		switch p.Type {
 		case rpc.PrincipalAPIKey:
-			// 旧逻辑:API Key 时记录裸 key 与固定占位 uuid。
-			apiKey := c.GetHeader("Authorization")
-			c.Set("api_key", apiKey[len("Bearer "):])
-			c.Set("uuid", "00000000-0000-0000-0000-000000000000")
+			// 记录 API Key ID 与名称，避免在 Context 中保留明文密钥
+			c.Set("api_key", p.APIKeyID)
+			c.Set("api_key_name", p.APIKeyName)
+			c.Set("uuid", p.APIKeyID)
 		case rpc.PrincipalUser:
 			if session, err := c.Cookie("session_token"); err == nil && session != "" {
 				c.Set("session", session)
@@ -63,6 +64,42 @@ func RequireRole(allowedRoles ...string) gin.HandlerFunc {
 		}
 		RespondError(c, http.StatusUnauthorized, "Unauthorized.")
 		c.Abort()
+	}
+}
+
+// RequireScope 校验 API Key 调用是否具备指定权限范围；交互式用户会话直接放行。
+func RequireScope(scope string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		p := GetPrincipal(c)
+		if p == nil {
+			RespondError(c, http.StatusUnauthorized, "Unauthorized.")
+			c.Abort()
+			return
+		}
+		if p.Type == rpc.PrincipalAPIKey && !p.HasScope(scope) {
+			RespondError(c, http.StatusForbidden, "API key lacks required scope: "+scope)
+			c.Abort()
+			return
+		}
+		c.Next()
+	}
+}
+
+// RequireUserSession 仅允许交互式用户会话访问，拒绝 API Key 凭证。
+func RequireUserSession() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		p := GetPrincipal(c)
+		if p == nil {
+			RespondError(c, http.StatusUnauthorized, "Unauthorized.")
+			c.Abort()
+			return
+		}
+		if p.Type != rpc.PrincipalUser {
+			RespondError(c, http.StatusForbidden, "This operation requires an interactive user session.")
+			c.Abort()
+			return
+		}
+		c.Next()
 	}
 }
 
@@ -145,7 +182,7 @@ func hasTempAccess(c *gin.Context) bool {
 		return false
 	}
 	allowKey, err := config.GetAs[string]("tempory_share_token", "")
-	if err != nil || allowKey == "" || tempKey != allowKey {
+	if err != nil || allowKey == "" || len(tempKey) != len(allowKey) || subtle.ConstantTimeCompare([]byte(tempKey), []byte(allowKey)) != 1 {
 		return false
 	}
 	expireAt, err := config.GetAs[int64]("tempory_share_token_expire_at", 0)
@@ -179,9 +216,6 @@ func extractClientToken(c *gin.Context) string {
 }
 
 func isApiKeyValid(apiKey string) bool {
-	apiKeyConfig, err := config.GetAs[string](config.ApiKeyKey, "")
-	if err != nil || len(apiKeyConfig) < 12 {
-		return false
-	}
-	return apiKey == "Bearer "+apiKeyConfig
+	_, ok := accounts.AuthenticateAPIKey(apiKey, "", false)
+	return ok
 }

@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/api"
 	"github.com/komari-monitor/komari/web/api/admin"
 	"github.com/komari-monitor/komari/web/api/client"
@@ -89,9 +90,9 @@ func registerAdminRoutes(r *gin.Engine) {
 	admin.RegisterPprofRoutes(g)
 
 	// --- 二进制/流/重定向类，保留 REST handler ---
-	g.GET("/download/backup", admin.DownloadBackup)
+	g.GET("/download/backup", api.RequireScope(rpc.ScopeSystemWrite), admin.DownloadBackup)
 	uploadHandler := admin.NewArchiveUploadHandler()
-	uploadGroup := g.Group("/upload")
+	uploadGroup := g.Group("/upload", api.RequireScope(rpc.ScopeSystemWrite))
 	{
 		uploadGroup.POST("/init", uploadHandler.Init)
 		uploadGroup.POST("/chunk", uploadHandler.Chunk)
@@ -100,38 +101,55 @@ func registerAdminRoutes(r *gin.Engine) {
 	}
 	g.GET("/test/geoip", jsonRpc.Bind("admin:testGeoip", jsonRpc.WithQuery("ip")))
 	g.POST("/test/sendMessage", jsonRpc.Bind("admin:testSendMessage"))
-	g.POST("/update/mmdb", admin.UpdateMmdbGeoIP)
-	g.POST("/update/user", admin.UpdateUser)
-	g.PUT("/update/favicon", admin.UploadFavicon)
-	g.POST("/update/favicon", admin.DeleteFavicon)
+	g.POST("/update/mmdb", api.RequireScope(rpc.ScopeSystemWrite), admin.UpdateMmdbGeoIP)
+	g.POST("/update/user", api.RequireScope(rpc.ScopeSystemWrite), admin.UpdateUser)
+	g.PUT("/update/favicon", api.RequireScope(rpc.ScopeSystemWrite), admin.UploadFavicon)
+	g.POST("/update/favicon", api.RequireScope(rpc.ScopeSystemWrite), admin.DeleteFavicon)
 
 	// theme 的安装流程通过统一的分片上传接口；其余主题接口保留 REST handler。
 	theme := g.Group("/theme")
 	{
-		theme.GET("/list", admin.ListThemes)
-		theme.POST("/delete", admin.DeleteTheme)
-		theme.GET("/set", admin.SetTheme)
-		theme.POST("/update", admin.UpdateTheme)
-		theme.POST("/import", admin.ImportTheme)
-		theme.POST("/settings", admin.UpdateThemeSettings)
-		theme.GET("/market/sources", admin.ListThemeMarketSources)
-		theme.POST("/market/sources", admin.CreateThemeMarketSource)
-		theme.PUT("/market/sources/:id", admin.UpdateThemeMarketSource)
-		theme.DELETE("/market/sources/:id", admin.DeleteThemeMarketSource)
-		theme.GET("/market/catalog", admin.ListThemeMarketCatalog)
-		theme.POST("/market/install", admin.InstallThemeFromMarket)
+		theme.GET("/list", api.RequireScope(rpc.ScopeSystemRead), admin.ListThemes)
+		theme.POST("/delete", api.RequireScope(rpc.ScopeSystemWrite), admin.DeleteTheme)
+		theme.GET("/set", api.RequireScope(rpc.ScopeSystemWrite), admin.SetTheme)
+		theme.POST("/update", api.RequireScope(rpc.ScopeSystemWrite), admin.UpdateTheme)
+		theme.POST("/import", api.RequireScope(rpc.ScopeSystemWrite), admin.ImportTheme)
+		theme.POST("/settings", api.RequireScope(rpc.ScopeSystemWrite), admin.UpdateThemeSettings)
+		theme.GET("/market/sources", api.RequireScope(rpc.ScopeSystemRead), admin.ListThemeMarketSources)
+		theme.POST("/market/sources", api.RequireScope(rpc.ScopeSystemWrite), admin.CreateThemeMarketSource)
+		theme.PUT("/market/sources/:id", api.RequireScope(rpc.ScopeSystemWrite), admin.UpdateThemeMarketSource)
+		theme.DELETE("/market/sources/:id", api.RequireScope(rpc.ScopeSystemWrite), admin.DeleteThemeMarketSource)
+		theme.GET("/market/catalog", api.RequireScope(rpc.ScopeSystemRead), admin.ListThemeMarketCatalog)
+		theme.POST("/market/install", api.RequireScope(rpc.ScopeSystemWrite), admin.InstallThemeFromMarket)
 	}
 
-	// 2FA 含二维码 PNG / 敏感操作，保留 REST handler。
-	twoFactor := g.Group("/2fa")
+	// 2FA 含二维码 / 敏感操作，仅允许交互式用户会话访问。
+	twoFactor := g.Group("/2fa", api.RequireUserSession())
 	{
+		twoFactor.GET("/status", admin.Get2FAStatus)
+		twoFactor.POST("/setup", admin.Setup2FA)
 		twoFactor.GET("/generate", admin.Generate2FA)
 		twoFactor.POST("/enable", admin.Enable2FA)
-		twoFactor.POST("/disable", api.RequireSensitive2FA(), admin.Disable2FA)
+		twoFactor.POST("/verify", admin.Verify2FAStepUp)
+		twoFactor.DELETE("/verify", admin.Revoke2FAStepUp)
+		twoFactor.POST("/recovery-codes/regenerate", api.RequireSensitive2FA(), admin.Regenerate2FARecoveryCodes)
+		twoFactor.POST("/disable", api.RequireStrictSensitive2FA(true), admin.Disable2FA)
 	}
 
-	// oauth2 绑定走重定向，保留 REST handler。
-	oauth2 := g.Group("/oauth2")
+	// API Key 管理：仅允许交互式用户会话访问。
+	apiKeys := g.Group("/api-keys", api.RequireUserSession())
+	{
+		apiKeys.GET("", admin.ListAPIKeys)
+		apiKeys.GET("/", admin.ListAPIKeys)
+		apiKeys.POST("", api.RequireSensitive2FA(), admin.CreateAPIKey)
+		apiKeys.POST("/", api.RequireSensitive2FA(), admin.CreateAPIKey)
+		apiKeys.PATCH("/:id", admin.UpdateAPIKey)
+		apiKeys.POST("/:id/rotate", api.RequireSensitive2FA(), admin.RotateAPIKey)
+		apiKeys.DELETE("/:id", admin.DeleteAPIKey)
+	}
+
+	// oauth2 绑定走重定向，保留 REST handler，仅允许交互式用户会话访问。
+	oauth2 := g.Group("/oauth2", api.RequireUserSession())
 	{
 		oauth2.GET("/bind", admin.BindingExternalAccount)
 		oauth2.POST("/unbind", admin.UnbindExternalAccount)
@@ -183,11 +201,11 @@ func registerAdminRoutes(r *gin.Engine) {
 		// RequestTerminal validates 2FA only when creating a new session. Reattach
 		// requests are authenticated against the existing session owner so a short
 		// network flap does not depend on the current TOTP window.
-		clientGroup.GET("/:uuid/terminal", terminal.RequestTerminal)
-		clientGroup.POST("/:uuid/file/upload", filemanager.Upload)
-		clientGroup.GET("/:uuid/file/download", filemanager.Download)
-		clientGroup.HEAD("/:uuid/file/download", filemanager.Download)
-		clientGroup.GET("/:uuid/file/preview-token", filemanager.CreatePreviewToken)
+		clientGroup.GET("/:uuid/terminal", api.RequireScope(rpc.ScopeTerminalAccess), terminal.RequestTerminal)
+		clientGroup.POST("/:uuid/file/upload", api.RequireScope(rpc.ScopeTerminalAccess), filemanager.Upload)
+		clientGroup.GET("/:uuid/file/download", api.RequireScope(rpc.ScopeTerminalAccess), filemanager.Download)
+		clientGroup.HEAD("/:uuid/file/download", api.RequireScope(rpc.ScopeTerminalAccess), filemanager.Download)
+		clientGroup.GET("/:uuid/file/preview-token", api.RequireScope(rpc.ScopeTerminalAccess), filemanager.CreatePreviewToken)
 	}
 
 	// records
@@ -213,17 +231,17 @@ func registerAdminRoutes(r *gin.Engine) {
 		pluginGroup.GET("/list", jsonRpc.Bind("admin:listPlugins"))
 		pluginGroup.POST("/enabled", jsonRpc.Bind("admin:setPluginEnabled"))
 		pluginGroup.GET("/logs", jsonRpc.Bind("admin:getPluginLogs", jsonRpc.WithQuery("short")))
-		pluginGroup.GET("/market/sources", admin.ListPluginMarketSources)
-		pluginGroup.POST("/market/sources", admin.CreatePluginMarketSource)
-		pluginGroup.PUT("/market/sources/:id", admin.UpdatePluginMarketSource)
-		pluginGroup.DELETE("/market/sources/:id", admin.DeletePluginMarketSource)
-		pluginGroup.GET("/market/catalog", admin.ListPluginMarketCatalog)
-		pluginGroup.POST("/market/install", admin.InstallPluginFromMarket)
+		pluginGroup.GET("/market/sources", api.RequireScope(rpc.ScopeSystemRead), admin.ListPluginMarketSources)
+		pluginGroup.POST("/market/sources", api.RequireScope(rpc.ScopeSystemWrite), admin.CreatePluginMarketSource)
+		pluginGroup.PUT("/market/sources/:id", api.RequireScope(rpc.ScopeSystemWrite), admin.UpdatePluginMarketSource)
+		pluginGroup.DELETE("/market/sources/:id", api.RequireScope(rpc.ScopeSystemWrite), admin.DeletePluginMarketSource)
+		pluginGroup.GET("/market/catalog", api.RequireScope(rpc.ScopeSystemRead), admin.ListPluginMarketCatalog)
+		pluginGroup.POST("/market/install", api.RequireScope(rpc.ScopeSystemWrite), admin.InstallPluginFromMarket)
 		pluginGroup.POST("/delete", jsonRpc.Bind("admin:deletePlugin"))
 		pluginGroup.GET("/configuration", jsonRpc.Bind("admin:getPluginConfiguration", jsonRpc.WithQuery("short")))
 		pluginGroup.POST("/configuration", jsonRpc.Bind("admin:setPluginConfiguration"))
 		// 插件注入的管理页面静态文件
-		pluginGroup.GET("/:short/*filepath", admin.ServePluginFile)
+		pluginGroup.GET("/:short/*filepath", api.RequireScope(rpc.ScopeSystemRead), admin.ServePluginFile)
 	}
 
 	// notifications

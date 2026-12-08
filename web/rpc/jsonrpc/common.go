@@ -450,6 +450,10 @@ func getMe(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) 
 		if meta.User == nil {
 			resp.LoggedIn = true
 			resp.Username = "api_key"
+			if meta.Principal.APIKeyName != "" {
+				resp.Username = meta.Principal.APIKeyName
+			}
+			resp.UUID = meta.Principal.APIKeyID
 			return resp, nil
 		}
 		resp.TwoFAEnabled = meta.User.TwoFactor != ""

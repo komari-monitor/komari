@@ -1,0 +1,105 @@
+package jsonrpc
+
+import "github.com/komari-monitor/komari/pkg/rpc"
+
+func init() {
+	registerScopes(rpc.ScopeNodesRead,
+		"admin:listClients",
+		"admin:getClient",
+		"admin:getClientTraffic",
+	)
+	registerScopes(rpc.ScopeNodesWrite,
+		"admin:addClient",
+		"admin:editClient",
+		"admin:removeClient",
+		"admin:orderClients",
+		"admin:getClientToken",
+		"admin:clearRecords",
+		"admin:clearAllRecords",
+		"admin:updateClientTrafficConfig",
+		"admin:calibrateClientTraffic",
+		"admin:resetClientTrafficCycle",
+		"admin:switchAgentVersion",
+		"admin:getAgentStartupConfig",
+	)
+	registerScopes(rpc.ScopeTasksRead,
+		"admin:getAllPingTasks",
+		"admin:getTasks",
+		"admin:getTaskById",
+		"admin:getTasksByClientId",
+		"admin:getTaskResultsByTaskId",
+		"admin:getSpecificTaskResult",
+	)
+	registerScopes(rpc.ScopeTasksWrite,
+		"admin:addPingTask",
+		"admin:editPingTask",
+		"admin:deletePingTask",
+		"admin:orderPingTask",
+	)
+	registerScopes(rpc.ScopeExecRun,
+		"admin:exec",
+	)
+	registerScopes(rpc.ScopeTerminalAccess,
+		"admin:listRecoverableTerminalSessions",
+		"admin:terminateTerminalSessions",
+		"admin:fileList",
+		"admin:fileListRoots",
+		"admin:fileStat",
+		"admin:fileMkdir",
+		"admin:fileDelete",
+		"admin:fileMove",
+		"admin:fileCopy",
+		"admin:fileChmod",
+		"admin:fileChown",
+		"admin:fileSearch",
+	)
+	registerScopes(rpc.ScopeNotificationsRead,
+		"admin:listNotificationChannels",
+		"admin:getNotificationChannelConfiguration",
+		"admin:listOfflineNotifications",
+	)
+	registerScopes(rpc.ScopeNotificationsWrite,
+		"admin:setNotificationChannelConfiguration",
+		"admin:editOfflineNotification",
+		"admin:enableOfflineNotification",
+		"admin:disableOfflineNotification",
+		"admin:sendNotification",
+		"admin:testSendMessage",
+	)
+	registerScopes(rpc.ScopeSystemRead,
+		"admin:getSettings",
+		"admin:getLastRunVersion",
+		"admin:getOidcProvider",
+		"admin:getLogs",
+		"admin:getSessions",
+		"admin:getDatabaseSize",
+		"admin:dbTables",
+		"admin:dbQuery",
+		"admin:testGeoip",
+		"admin:listPlugins",
+		"admin:getPluginLogs",
+		"admin:getPluginConfiguration",
+		"admin:listMetricDefinitions",
+		"admin:getMetricMigrationStatus",
+	)
+	registerScopes(rpc.ScopeSystemWrite,
+		"admin:editSettings",
+		"admin:setOidcProvider",
+		"admin:deleteSession",
+		"admin:deleteAllSessions",
+		"admin:vacuumDatabase",
+		"admin:dbExec",
+		"admin:setPluginEnabled",
+		"admin:deletePlugin",
+		"admin:setPluginConfiguration",
+		"admin:updateMetricDefinition",
+		"admin:startMetricMigration",
+		"admin:cancelMetricMigration",
+	)
+}
+
+func registerScopes(scope string, methods ...string) {
+	for _, method := range methods {
+		rpc.RegisterMethodScope(method, scope)
+	}
+}

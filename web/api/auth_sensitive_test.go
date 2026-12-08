@@ -201,3 +201,20 @@ func TestRequireSensitive2FAAbortsAndPasses(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifySensitive2FACoreEnforcesRateLimit(t *testing.T) {
+	resetIdentityState(t)
+	userUUID := create2FAUser(t, "rate-limited-core", "JBSWY3DPEHPK3PXP")
+
+	for i := 0; i < 5; i++ {
+		err := VerifySensitive2FACore(userUUID, "000000", false)
+		if err == nil || !strings.Contains(err.Error(), "Invalid 2FA code") {
+			t.Fatalf("attempt %d err = %v, want Invalid 2FA code", i+1, err)
+		}
+	}
+
+	err := VerifySensitive2FACore(userUUID, "000000", false)
+	if err == nil || statusCodeOf2FAError(err) != http.StatusTooManyRequests {
+		t.Fatalf("6th attempt err = %v (status %d), want 429 TooManyRequests", err, statusCodeOf2FAError(err))
+	}
+}

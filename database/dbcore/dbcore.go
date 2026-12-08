@@ -2,6 +2,8 @@ package dbcore
 
 import (
 	"archive/zip"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/internal/config"
@@ -337,6 +340,12 @@ func GetDBInstance() *gorm.DB {
 	return instance
 }
 
+// GetDBInstanceIfInitialized returns the global DB instance if Initialize has
+// already succeeded, or nil without triggering initialization.
+func GetDBInstanceIfInitialized() *gorm.DB {
+	return instance
+}
+
 // Close 关闭底层数据库连接，供关闭流程调用。
 func Close() error {
 	if instance == nil {
@@ -459,6 +468,8 @@ func doInitialize() error {
 
 	err = instance.AutoMigrate(
 		&models.User{},
+		&models.TwoFactorRecoveryCode{},
+		&models.APIKey{},
 		&models.Client{},
 		&models.ClientTrafficLedger{},
 		&models.Log{},
@@ -484,5 +495,64 @@ func doInitialize() error {
 		logger.Errorf("dbcore", "Failed to create Task and TaskResult table, it may already exist: %v", err)
 	}
 
+	if err := migrateLegacyAPIKey(instance); err != nil {
+		logger.Errorf("dbcore", "Failed to migrate legacy API key: %v", err)
+	}
+
 	return nil
+}
+
+// migrateLegacyAPIKey converts the legacy plaintext config api_key into a
+// hashed models.APIKey row and clears the legacy config entry.
+func migrateLegacyAPIKey(db *gorm.DB) error {
+	if db == nil {
+		return nil
+	}
+	legacyKey, err := config.GetAs[string](config.ApiKeyKey, "")
+	if err != nil || len(legacyKey) < 12 {
+		return nil
+	}
+
+	sum := sha256.Sum256([]byte(legacyKey))
+	keyHash := hex.EncodeToString(sum[:])
+
+	var count int64
+	if err := db.Model(&models.APIKey{}).Where("key_hash = ?", keyHash).Count(&count).Error; err != nil {
+		return err
+	}
+	if count == 0 {
+		prefix := legacyKey
+		if len(prefix) > 12 {
+			prefix = prefix[:12]
+		}
+		last4 := legacyKey
+		if len(last4) > 4 {
+			last4 = last4[len(last4)-4:]
+		}
+
+		var ownerUUID string
+		var users []models.User
+		if err := db.Select("uuid").Order("created_at asc").Limit(1).Find(&users).Error; err == nil && len(users) > 0 {
+			ownerUUID = users[0].UUID
+		}
+
+		record := models.APIKey{
+			ID:          uuid.New().String(),
+			UserUUID:    ownerUUID,
+			Name:        "Legacy API Key",
+			Description: "Auto-migrated from legacy global API key",
+			KeyPrefix:   prefix,
+			KeyLast4:    last4,
+			KeyHash:     keyHash,
+			Scopes:      models.StringArray{"*"},
+			AllowedIPs:  models.StringArray{},
+			Enabled:     true,
+			IsLegacy:    true,
+		}
+		if err := db.Create(&record).Error; err != nil {
+			return err
+		}
+	}
+
+	return config.Set(config.ApiKeyKey, "")
 }

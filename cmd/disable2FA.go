@@ -16,8 +16,16 @@ var Disable2FA = &cobra.Command{
 	Run: func(cmd *cobra.Command, args []string) {
 		db := dbcore.GetDBInstance()
 		err := db.Transaction(func(tx *gorm.DB) error {
-			return tx.Model(&models.User{}).Where("two_factor != ?", "").
-				Update("two_factor", "").Error
+			if err := tx.Model(&models.User{}).Where("two_factor != ?", "").
+				Updates(map[string]any{
+					"two_factor":              "",
+					"two_factor_enabled_at":   nil,
+					"two_factor_last_used_at": nil,
+					"two_factor_last_step":    0,
+				}).Error; err != nil {
+				return err
+			}
+			return tx.Where("1 = 1").Delete(&models.TwoFactorRecoveryCode{}).Error
 		})
 		if err != nil {
 			cmd.Println("Error:", err)
