@@ -98,6 +98,18 @@ func InitGeoIp() {
 			CurrentProvider = &EmptyProvider{}
 			logger.Warn("geoip", "failed to initialize GeoJS service; using EmptyProvider")
 		}
+	case "ip2location":
+		NewCurrentProvider, err := NewIP2LocationService()
+		if err != nil {
+			logger.Error("geoip", "failed to initialize IP2Location.io service", "error", err)
+		}
+		if NewCurrentProvider != nil {
+			CurrentProvider = NewCurrentProvider
+			logger.Info("geoip", "using GeoIP provider", "provider", "ip2location.io")
+		} else {
+			CurrentProvider = &EmptyProvider{}
+			logger.Warn("geoip", "failed to initialize IP2Location.io service; using EmptyProvider")
+		}
 	case "ipinfo":
 		NewCurrentProvider, err := NewIPInfoService()
 		if err != nil {
