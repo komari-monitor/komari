@@ -190,7 +190,9 @@ type rollupBucket struct {
 	// digest estimates percentiles for represented values.
 	//
 	// digest 用于估算该桶代表值的百分位。
-	digest *TDigest
+	digest      *TDigest
+	compression float64
+	noDigest    bool
 	// tagsHash carries the stable tag-set fingerprint for this rollup cell.
 	//
 	// tagsHash 携带该 rollup 单元的稳定标签集合指纹。
@@ -213,16 +215,33 @@ func newRollupBucket(compression float64) *rollupBucket {
 // newRollupBucketWithDigest creates a query or compaction accumulator. Query
 // paths only need the digest for percentile aggregations.
 func newRollupBucketWithDigest(compression float64, includeDigest bool) *rollupBucket {
-	bucket := &rollupBucket{
-		min:     0,
-		max:     0,
-		firstTS: 0,
-		lastTS:  0,
+	if !includeDigest {
+		return &rollupBucket{noDigest: true}
 	}
-	if includeDigest {
-		bucket.digest = NewTDigest(compression)
+	if compression <= 1 {
+		compression = defaultTDigestCompression
 	}
-	return bucket
+	return &rollupBucket{
+		compression: compression,
+	}
+}
+
+func (b *rollupBucket) effectiveCompression() float64 {
+	if b.compression <= 1 {
+		return defaultTDigestCompression
+	}
+	return b.compression
+}
+
+func (b *rollupBucket) compactDigest() {
+	if b == nil || b.digest == nil {
+		return
+	}
+	if b.count == 0 || b.min == b.max {
+		b.digest = nil
+		return
+	}
+	b.digest.compact()
 }
 
 func (b *rollupBucket) clone(includeDigest bool) *rollupBucket {
@@ -231,8 +250,10 @@ func (b *rollupBucket) clone(includeDigest bool) *rollupBucket {
 	}
 	cloned := *b
 	if includeDigest {
+		cloned.noDigest = false
 		cloned.digest = b.digest.clone()
 	} else {
+		cloned.noDigest = true
 		cloned.digest = nil
 	}
 	return &cloned
@@ -242,6 +263,8 @@ func (b *rollupBucket) clone(includeDigest bool) *rollupBucket {
 //
 // addPoint 将一个原始观测值合入当前桶。
 func (b *rollupBucket) addPoint(value float64, tsMilli int64) {
+	prevCount := b.count
+	prevMin := b.min
 	if b.count == 0 {
 		b.min, b.max = value, value
 		b.firstVal, b.firstTS = value, tsMilli
@@ -263,8 +286,16 @@ func (b *rollupBucket) addPoint(value float64, tsMilli int64) {
 	b.count++
 	b.sum += value
 	b.sumSq += value * value
-	if b.digest != nil {
-		b.digest.Add(value, 1)
+	if !b.noDigest {
+		if b.digest != nil {
+			b.digest.Add(value, 1)
+		} else if b.min != b.max {
+			b.digest = NewTDigest(b.effectiveCompression())
+			if prevCount > 0 {
+				b.digest.Add(prevMin, float64(prevCount))
+			}
+			b.digest.Add(value, 1)
+		}
 	}
 }
 
@@ -275,9 +306,10 @@ func (b *rollupBucket) addPoint(value float64, tsMilli int64) {
 // mergeStored 将一个已汇总的细层 rollup 行合入当前更粗桶。这是级联步骤：
 // tier i+1 的桶通过合并其覆盖的 tier i 行构建。
 func (b *rollupBucket) mergeStored(o *rollupBucket) {
-	if o.count == 0 {
+	if o == nil || o.count == 0 {
 		return
 	}
+	prevCount, prevMin, prevMax := b.count, b.min, b.max
 	if b.count == 0 {
 		b.min, b.max = o.min, o.max
 		b.firstVal, b.firstTS = o.firstVal, o.firstTS
@@ -299,11 +331,35 @@ func (b *rollupBucket) mergeStored(o *rollupBucket) {
 	b.count += o.count
 	b.sum += o.sum
 	b.sumSq += o.sumSq
-	if o.digest != nil {
-		if b.digest == nil {
-			b.digest = NewTDigest(defaultTDigestCompression)
+	if b.noDigest {
+		return
+	}
+	if b.digest == nil && o.digest == nil {
+		if b.min != b.max {
+			b.digest = NewTDigest(b.effectiveCompression())
+			if prevCount > 0 && prevMin == prevMax {
+				b.digest.Add(prevMin, float64(prevCount))
+			}
+			if o.min == o.max {
+				b.digest.Add(o.min, float64(o.count))
+			}
 		}
+		return
+	}
+	if b.digest == nil {
+		comp := b.effectiveCompression()
+		if comp == defaultTDigestCompression && o.digest != nil && o.digest.compression > 1 {
+			comp = o.digest.compression
+		}
+		b.digest = NewTDigest(comp)
+		if prevCount > 0 && prevMin == prevMax {
+			b.digest.Add(prevMin, float64(prevCount))
+		}
+	}
+	if o.digest != nil {
 		b.digest.Merge(o.digest)
+	} else if o.min == o.max {
+		b.digest.Add(o.min, float64(o.count))
 	}
 }
 
@@ -337,6 +393,18 @@ func digestFromRollup(count int64, min, max float64, blob []byte, compression fl
 	default:
 		return nil, fmt.Errorf("metric: missing t-digest for rollup with %d samples", count)
 	}
+}
+
+// digestFromRollupLazy omits constant-bucket TDigest allocations for callers
+// that materialize constant percentiles lazily from count/min/max.
+func digestFromRollupLazy(count int64, min, max float64, blob []byte) (*TDigest, error) {
+	if len(blob) > 0 {
+		return DecodeTDigest(blob)
+	}
+	if count == 0 || min == max {
+		return nil, nil
+	}
+	return nil, fmt.Errorf("metric: missing t-digest for rollup with %d samples", count)
 }
 
 // value computes the requested aggregation from the bucket summaries. ok=false
@@ -378,7 +446,16 @@ func (b *rollupBucket) value(agg Aggregation) (float64, bool) {
 		return 0, false // rate needs the ordered raw series; not in a rollup
 	default:
 		if frac, ok := parsePercentile(agg); ok {
-			if b.digest == nil || b.digest.Count() == 0 {
+			if b.count == 0 {
+				return 0, true
+			}
+			if b.digest == nil {
+				if b.min == b.max {
+					return b.min, true
+				}
+				return 0, true
+			}
+			if b.digest.Count() == 0 {
 				return 0, true
 			}
 			return b.digest.Quantile(frac), true

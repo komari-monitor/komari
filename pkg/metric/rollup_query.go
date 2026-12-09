@@ -220,7 +220,7 @@ func scanStoredRollupsForMaintenance(rows *sql.Rows, needDigest bool, compressio
 		}
 		var decoded *TDigest
 		if needDigest {
-			decoded, err = digestFromRollup(count, min, max, digest, compression)
+			decoded, err = digestFromRollupLazy(count, min, max, digest)
 			if err != nil {
 				return nil, err
 			}

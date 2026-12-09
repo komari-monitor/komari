@@ -333,7 +333,7 @@ func (s *Store) readRollupBucketsBatchTx(ctx context.Context, metricName string,
 					rows.Close()
 					return nil, err
 				}
-				d, err := digestFromRollup(count, min, max, digest, s.rollupPolicy().compression())
+				d, err := digestFromRollupLazy(count, min, max, digest)
 				if err != nil {
 					rows.Close()
 					return nil, err
@@ -382,7 +382,7 @@ func (s *Store) readRollupBucketTx(ctx context.Context, metricName string, key r
 	if err != nil {
 		return nil, err
 	}
-	d, err := digestFromRollup(count, min, max, digest, s.rollupPolicy().compression())
+	d, err := digestFromRollupLazy(count, min, max, digest)
 	if err != nil {
 		return nil, err
 	}

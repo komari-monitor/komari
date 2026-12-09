@@ -475,6 +475,20 @@ func (s *Store) scanCoarseRollupGroup(query BatchSeriesQuery, group *batchSeries
 				continue
 			}
 		}
+		if parent.acc != nil {
+			if parent.acc.count == 0 {
+				continue
+			}
+			meta, matched, err := memorySeriesMeta(seriesByIdentity, key.metricName, key.entityID, key.tagsHash, parent.acc.tagsJSON, query.Tags, query.OmitTags)
+			if err != nil {
+				return err
+			}
+			if !matched {
+				continue
+			}
+			accumulators[key.metricName].consume(meta, key.bucket, parent.acc.count, parent.acc.sum, parent.acc.sumSq, parent.acc.min, parent.acc.max, parent.acc.firstVal, parent.acc.firstTS, parent.acc.lastVal, parent.acc.lastTS, parent.acc.digest)
+			continue
+		}
 		childKeys := make([]rollupKey, 0, len(parent.children))
 		for childKey := range parent.children {
 			childKeys = append(childKeys, childKey)
@@ -623,6 +637,7 @@ func mergeRollupValues(target *rollupBucket, count int64, sum, sumSq, min, max, 
 	if count == 0 {
 		return
 	}
+	prevCount, prevMin, prevMax := target.count, target.min, target.max
 	if target.count == 0 {
 		target.min, target.max = min, max
 		target.firstVal, target.firstTS = firstVal, firstTS
@@ -644,8 +659,35 @@ func mergeRollupValues(target *rollupBucket, count int64, sum, sumSq, min, max, 
 	target.count += count
 	target.sum += sum
 	target.sumSq += sumSq
-	if includeDigest && digest != nil {
+	if !includeDigest {
+		return
+	}
+	if target.digest == nil && digest == nil {
+		if target.min != target.max {
+			target.digest = NewTDigest(target.effectiveCompression())
+			if prevCount > 0 && prevMin == prevMax {
+				target.digest.Add(prevMin, float64(prevCount))
+			}
+			if min == max {
+				target.digest.Add(min, float64(count))
+			}
+		}
+		return
+	}
+	if target.digest == nil {
+		comp := target.effectiveCompression()
+		if comp == defaultTDigestCompression && digest != nil && digest.compression > 1 {
+			comp = digest.compression
+		}
+		target.digest = NewTDigest(comp)
+		if prevCount > 0 && prevMin == prevMax {
+			target.digest.Add(prevMin, float64(prevCount))
+		}
+	}
+	if digest != nil {
 		target.digest.Merge(digest)
+	} else if min == max {
+		target.digest.Add(min, float64(count))
 	}
 }
 

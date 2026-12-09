@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/komari-monitor/komari/internal/ttlcache"
 	"github.com/komari-monitor/komari/utils"
 	"github.com/komari-monitor/komari/web/oauth/factory"
-	"github.com/patrickmn/go-cache"
 )
 
 func (q *QQ) GetName() string {
@@ -59,7 +59,7 @@ func (q *QQ) GetAuthorizationURL(redirectURI string) (string, string) {
 		return "", state
 	}
 
-	q.stateCache.Set(state, true, cache.DefaultExpiration)
+	q.stateCache.Set(state, true, ttlcache.DefaultExpiration)
 	return result.URL, state
 }
 
@@ -135,7 +135,7 @@ func (q *QQ) OnCallback(ctx *gin.Context, state string, query map[string]string,
 }
 
 func (q *QQ) Init() error {
-	q.stateCache = cache.New(time.Minute*5, time.Minute*10)
+	q.stateCache = ttlcache.New[string, bool](time.Minute * 5)
 	return nil
 }
 

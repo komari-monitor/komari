@@ -16,16 +16,15 @@ import (
 	"github.com/komari-monitor/komari/internal/config"
 	"github.com/komari-monitor/komari/internal/metricstore"
 	"github.com/komari-monitor/komari/internal/trafficledger"
+	"github.com/komari-monitor/komari/internal/ttlcache"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	v2 "github.com/komari-monitor/komari/protocol/v2"
 	"github.com/komari-monitor/komari/utils"
 	agent_runtime "github.com/komari-monitor/komari/web/agent"
-
-	cache "github.com/patrickmn/go-cache"
 )
 
 // pingstats:<uuid>
-var pingStatsCache = cache.New(1*time.Minute, 2*time.Minute)
+var pingStatsCache = ttlcache.New[string, map[string]pingStat](1 * time.Minute)
 
 type pingStat struct {
 	Name   string  `json:"name"`
@@ -43,10 +42,8 @@ func getPingStatsForNode(uuid string, pingTasks []models.PingTask) map[string]pi
 		return map[string]pingStat{}
 	}
 	key := fmt.Sprintf("pingstats:%s", uuid)
-	if v, ok := pingStatsCache.Get(key); ok {
-		if m, ok2 := v.(map[string]pingStat); ok2 {
-			return m
-		}
+	if m, ok := pingStatsCache.Get(key); ok {
+		return m
 	}
 	// 筛选属于该节点的任务
 	assigned := make([]models.PingTask, 0, 4)
@@ -57,7 +54,7 @@ func getPingStatsForNode(uuid string, pingTasks []models.PingTask) map[string]pi
 	}
 	if len(assigned) == 0 {
 		empty := map[string]pingStat{}
-		pingStatsCache.Set(key, empty, cache.DefaultExpiration)
+		pingStatsCache.Set(key, empty, ttlcache.DefaultExpiration)
 		return empty
 	}
 	end := time.Now().UTC()
@@ -65,7 +62,7 @@ func getPingStatsForNode(uuid string, pingTasks []models.PingTask) map[string]pi
 	recs, err := metricstore.GetPingRecords(context.Background(), uuid, -1, start, end)
 	if err != nil || len(recs) == 0 {
 		empty := map[string]pingStat{}
-		pingStatsCache.Set(key, empty, cache.DefaultExpiration)
+		pingStatsCache.Set(key, empty, ttlcache.DefaultExpiration)
 		return empty
 	}
 	grouped := make(map[uint][]models.PingRecord)
@@ -161,7 +158,7 @@ func getPingStatsForNode(uuid string, pingTasks []models.PingTask) map[string]pi
 			Max:    maxLat,
 		}
 	}
-	pingStatsCache.Set(key, result, cache.DefaultExpiration)
+	pingStatsCache.Set(key, result, ttlcache.DefaultExpiration)
 	return result
 }
 

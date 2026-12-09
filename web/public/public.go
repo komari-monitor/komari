@@ -19,7 +19,7 @@ import (
 var PublicFS embed.FS
 
 //go:embed defaultTheme/dist.tar.zst
-var embeddedDistArchive []byte
+var embeddedDistArchive string
 
 // 常量定义
 const (
@@ -125,6 +125,45 @@ func StaticRestricted(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFu
 	static(r, noRoute, true)
 }
 
+func isHashedDefaultAssetPath(embedPath string) bool {
+	if !strings.HasPrefix(embedPath, "dist/assets/") {
+		return false
+	}
+	if strings.HasPrefix(embedPath, "dist/assets/flags/") || strings.HasPrefix(embedPath, "dist/assets/logo/") {
+		return false
+	}
+	switch strings.ToLower(path.Ext(embedPath)) {
+	case ".js", ".css", ".ttf", ".woff", ".woff2":
+		return true
+	default:
+		return false
+	}
+}
+
+func serveResolvedFile(c *gin.Context, diskPath string, embedContent []byte, mimeType string, isHashedAsset bool) bool {
+	if diskPath == "" {
+		c.Data(http.StatusOK, mimeType, embedContent)
+		return true
+	}
+	f, err := os.Open(diskPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.IsDir() {
+		return false
+	}
+	if mimeType != "" {
+		c.Header("Content-Type", mimeType)
+	}
+	if isHashedAsset {
+		c.Header("Cache-Control", "public, max-age=31536000, immutable")
+	}
+	http.ServeContent(c.Writer, c.Request, info.Name(), info.ModTime(), f)
+	return true
+}
+
 func static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc), forceDefaultTheme bool) {
 	// 初始化嵌入式文件系统，指向 defaultTheme 根目录。
 	defaultThemeFS, err := fs.Sub(PublicFS, "defaultTheme")
@@ -143,54 +182,49 @@ func static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc), force
 		return cfg
 	}
 
-	// 核心逻辑：获取文件内容
-	// filePath: 相对于主题根目录的路径 (例如 "theme.json" 或 "dist/assets/a.js")
-	// 返回: content, contentType, exists
-	getFileContent := func(themeID string, relativePath string) ([]byte, string, bool) {
+	// 核心逻辑：定位文件内容（磁盘路径或嵌入只读元数据）
+	// relativePath: 相对于主题根目录的路径 (例如 "komari-theme.json" 或 "dist/assets/a.js")
+	resolveFile := func(themeID string, relativePath string) (diskPath string, embedContent []byte, contentType string, isDefaultHashed bool, exists bool) {
 		cleanPath := strings.TrimPrefix(relativePath, "/")
 
 		cleanPath = filepath.Clean(cleanPath)
 
 		if themeID != DefaultTheme {
 			if strings.Contains(themeID, "..") || strings.Contains(themeID, "/") || strings.Contains(themeID, "\\") {
-				return nil, "", false
+				return "", nil, "", false, false
 			}
 
 			themeBasePath := filepath.Join(DataDir, ThemesDir, themeID)
 
 			if !isSafePath(themeBasePath, cleanPath) {
-				return nil, "", false
+				return "", nil, "", false, false
 			}
 
 			localPath := filepath.Join(themeBasePath, cleanPath)
 			// 检查文件是否存在且不是目录
 			if info, err := os.Stat(localPath); err == nil && !info.IsDir() {
-				content, err := os.ReadFile(localPath)
-				if err == nil {
-					return content, mime.TypeByExtension(filepath.Ext(localPath)), true
-				}
+				return localPath, nil, mime.TypeByExtension(filepath.Ext(localPath)), false, true
 			}
-			// 本地文件不存在，或读取失败 -> 继续向下回退
+			// 本地文件不存在 -> 继续向下回退
 		}
 
-		// 2. 尝试从嵌入式 defaultTheme/{cleanPath} 读取
-		// fs.ReadFile 处理 embed 路径时使用 "/"
+		// 2. 尝试从默认主题目录或嵌入式 defaultTheme/{cleanPath} 读取
 		embedPath := filepath.ToSlash(cleanPath)
 
 		if strings.Contains(embedPath, "..") {
-			return nil, "", false
+			return "", nil, "", false, false
 		}
 
 		if strings.HasPrefix(embedPath, DistDir+"/") {
-			content, err := os.ReadFile(filepath.Join(defaultDistCacheDir, filepath.FromSlash(strings.TrimPrefix(embedPath, DistDir+"/"))))
-			if err == nil {
-				return content, mime.TypeByExtension(filepath.Ext(embedPath)), true
+			candidate := filepath.Join(defaultDistCacheDir, filepath.FromSlash(strings.TrimPrefix(embedPath, DistDir+"/")))
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+				return candidate, nil, mime.TypeByExtension(filepath.Ext(embedPath)), isHashedDefaultAssetPath(embedPath), true
 			}
 		} else if content, err := fs.ReadFile(defaultThemeFS, embedPath); err == nil {
-			return content, mime.TypeByExtension(filepath.Ext(embedPath)), true
+			return "", content, mime.TypeByExtension(filepath.Ext(embedPath)), false, true
 		}
 
-		return nil, "", false
+		return "", nil, "", false, false
 	}
 
 	// 核心逻辑：渲染 Index.html
@@ -209,7 +243,14 @@ func static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc), force
 
 		// 获取 dist/index.html (相对于主题根目录)
 		targetFile := path.Join(DistDir, IndexFile)
-		content, _, exists := getFileContent(currentTheme, targetFile)
+		diskPath, content, _, _, exists := resolveFile(currentTheme, targetFile)
+		if exists && diskPath != "" {
+			var err error
+			content, err = os.ReadFile(diskPath)
+			if err != nil {
+				exists = false
+			}
+		}
 
 		if !exists {
 			c.String(http.StatusNotFound, "Index file missing (checked %s/dist/index.html and default).", currentTheme)
@@ -253,17 +294,15 @@ func static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc), force
 			}
 		}
 
-		// 其次：当前主题的 dist/favicon.ico 或 theme_root/favicon.ico ?
-		// 通常构建后的资源在 dist 中，这里假设优先找 dist 内的，如果你的 favicon 在根目录，去掉 DistDir 拼接即可
+		// 其次：当前主题的 dist/favicon.ico
 		cfg := getConfig()
 		themeFaviconPath := path.Join(DistDir, FaviconFile)
 		currentTheme := cfg[config.ThemeKey].(string)
 		if forceDefaultTheme {
 			currentTheme = DefaultTheme
 		}
-		content, mimeType, exists := getFileContent(currentTheme, themeFaviconPath)
-		if exists {
-			c.Data(http.StatusOK, mimeType, content)
+		diskPath, content, mimeType, isHashed, exists := resolveFile(currentTheme, themeFaviconPath)
+		if exists && serveResolvedFile(c, diskPath, content, mimeType, isHashed) {
 			return
 		}
 
@@ -281,12 +320,11 @@ func static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc), force
 		if forceDefaultTheme {
 			themeID = DefaultTheme
 		}
-		// c.Param("path") 包含了开头的 /，getFileContent 会处理
+		// c.Param("path") 包含了开头的 /，resolveFile 会处理
 		filePath := c.Param("path")
 
-		content, mimeType, exists := getFileContent(themeID, filePath)
-		if exists {
-			c.Data(http.StatusOK, mimeType, content)
+		diskPath, content, mimeType, isHashed, exists := resolveFile(themeID, filePath)
+		if exists && serveResolvedFile(c, diskPath, content, mimeType, isHashed) {
 			return
 		}
 		c.Status(http.StatusNotFound)
@@ -344,19 +382,10 @@ func static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc), force
 		// SPA 静态资源回退
 		distPath := path.Join(DistDir, reqPath)
 
-		content, mimeType, exists := getFileContent(currentTheme, distPath)
-		if exists {
-			c.Data(http.StatusOK, mimeType, content)
+		diskPath, content, mimeType, isHashed, exists := resolveFile(currentTheme, distPath)
+		if exists && serveResolvedFile(c, diskPath, content, mimeType, isHashed) {
 			return
 		}
-
-		// 如果资源不存在，且路径包含扩展名 (如 .js, .css, .png)，则返回 404
-		// 避免将 index.html 作为 js 文件返回导致 "Failed to fetch dynamically imported module"
-		//ext := filepath.Ext(reqPath)
-		//if ext != "" && ext != ".html" {
-		//	c.Status(http.StatusNotFound)
-		//	return
-		//}
 
 		// 路由 (如 /dashboard, /settings) -> 返回 index.html
 		serveIndex(c)

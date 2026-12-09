@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -23,31 +24,54 @@ import (
 	"github.com/komari-monitor/komari/web/filemanager"
 )
 
+var gzipReaderPool sync.Pool
+
+type inboundV2Request struct {
+	JSONRPC string          `json:"jsonrpc"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	ID      any             `json:"id,omitempty"`
+}
+
 func readMaybeCompressedBody(r *http.Request) ([]byte, error) {
 	defer r.Body.Close()
 	if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
-		zr, err := gzip.NewReader(r.Body)
-		if err != nil {
+		zr, _ := gzipReaderPool.Get().(*gzip.Reader)
+		if zr == nil {
+			var err error
+			zr, err = gzip.NewReader(r.Body)
+			if err != nil {
+				return nil, err
+			}
+		} else if err := zr.Reset(r.Body); err != nil {
 			return nil, err
 		}
-		defer zr.Close()
-		return io.ReadAll(zr)
+		data, err := io.ReadAll(zr)
+		if closeErr := zr.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+		if err == nil {
+			// Clear reference to r.Body before returning reader to pool.
+			_ = zr.Reset(bytes.NewReader(nil))
+			gzipReaderPool.Put(zr)
+		}
+		return data, err
 	}
 	return io.ReadAll(r.Body)
 }
 
-func bindV2Params[T any](raw any, target *T) error {
-	b, err := json.Marshal(raw)
-	if err != nil {
-		return err
+func bindV2Params[T any](raw json.RawMessage, target *T) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
 	}
-	return json.Unmarshal(b, target)
+	return json.Unmarshal(trimmed, target)
 }
 
 // handleV2RPC dispatches one v2 JSON-RPC request. markPresence mirrors the
 // transport: HTTP POST bodies refresh the POST presence session, while frames
 // arriving over WebSocket must leave presence to the connection lifecycle.
-func handleV2RPC(uuid string, req v2.Request, allowWait, markPresence bool) v2.Response {
+func handleV2RPC(uuid string, req inboundV2Request, allowWait, markPresence bool) v2.Response {
 	if req.JSONRPC != v2.Version {
 		return v2.Error(req.ID, -32600, "invalid jsonrpc version", nil)
 	}
@@ -141,7 +165,7 @@ func UploadV2RPC(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, v2.Error(nil, -32700, "invalid compressed body", err.Error()))
 		return
 	}
-	var req v2.Request
+	var req inboundV2Request
 	if err := json.Unmarshal(bytesBody, &req); err != nil {
 		c.JSON(http.StatusBadRequest, v2.Error(nil, -32700, "parse error", err.Error()))
 		return
@@ -203,7 +227,7 @@ func WebSocketV2RPC(c *gin.Context) {
 			return
 		}
 		message = bytes.TrimSpace(message)
-		var req v2.Request
+		var req inboundV2Request
 		if err := json.Unmarshal(message, &req); err != nil {
 			conn.WriteJSON(v2.Error(nil, -32700, "parse error", err.Error()))
 			continue

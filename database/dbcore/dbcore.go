@@ -181,7 +181,7 @@ const SystemVersionKey = "system_version"
 
 const (
 	mainSQLiteBusyTimeout       = 5 * time.Second
-	mainSQLiteCacheSizeKB       = 8 * 1024
+	mainSQLiteCacheSizeKB       = 2 * 1024
 	mainSQLiteWALAutoCheckpoint = 256
 	mainSQLiteJournalSizeLimit  = 1 << 20
 )

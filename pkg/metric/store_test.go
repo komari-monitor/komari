@@ -331,3 +331,46 @@ func assertSQLiteConnectionTuning(t *testing.T, ctx context.Context, conn *sql.C
 		t.Fatal("PRAGMA cache_spill is disabled")
 	}
 }
+
+func TestSQLiteReadPoolSeparateCacheIdleExpiryAndShrinkMemory(t *testing.T) {
+	ctx := context.Background()
+	dsn := "file:" + filepath.ToSlash(filepath.Join(t.TempDir(), "metrics.db")) + "?mode=rwc&_txlock=immediate"
+	store, err := Open(ctx, SQLite(
+		dsn,
+		WithSQLiteCacheSizeKB(4*1024),
+		WithSQLiteReadPool(2),
+		WithSQLiteReadPoolCacheSizeKB(2*1024),
+		WithSQLiteReadPoolConnMaxIdleTime(50*time.Millisecond),
+	))
+	if err != nil {
+		t.Fatalf("open sqlite store: %v", err)
+	}
+	defer store.Close()
+
+	var writeCache, readCache int
+	if err := store.db.QueryRowContext(ctx, "PRAGMA cache_size").Scan(&writeCache); err != nil {
+		t.Fatalf("query write cache_size: %v", err)
+	}
+	if err := store.readDB.QueryRowContext(ctx, "PRAGMA cache_size").Scan(&readCache); err != nil {
+		t.Fatalf("query read cache_size: %v", err)
+	}
+	if writeCache != -4*1024 {
+		t.Fatalf("write cache_size = %d, want -4096", writeCache)
+	}
+	if readCache != -2*1024 {
+		t.Fatalf("read cache_size = %d, want -2048", readCache)
+	}
+
+	if err := store.ShrinkMemory(ctx); err != nil {
+		t.Fatalf("ShrinkMemory failed: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if store.readDB.Stats().OpenConnections == 0 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("expected idle read pool connections to close, still open=%d", store.readDB.Stats().OpenConnections)
+}

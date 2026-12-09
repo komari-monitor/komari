@@ -25,15 +25,61 @@ type coarseRollupKey struct {
 
 type coarseRollup struct {
 	// higher lists the active tiers above interval, nearest first.
-	higher   []time.Duration
-	children map[rollupKey]*rollupBucket
+	higher        []time.Duration
+	children      map[rollupKey]*rollupBucket
+	acc           *rollupBucket
+	childInterval time.Duration
+	mergedMask    uint64
+	mergedBuckets map[int64]struct{}
+}
+
+func (r *coarseRollup) childSlot(parentBucket, childBucket int64) (uint, bool) {
+	step := r.childInterval.Milliseconds()
+	if step <= 0 {
+		return 0, false
+	}
+	delta := childBucket - parentBucket
+	if delta < 0 || delta%step != 0 {
+		return 0, false
+	}
+	slot := delta / step
+	if slot >= 64 {
+		return 0, false
+	}
+	return uint(slot), true
+}
+
+func (r *coarseRollup) isMerged(parentBucket, childBucket int64) bool {
+	if slot, ok := r.childSlot(parentBucket, childBucket); ok {
+		return r.mergedMask&(1<<slot) != 0
+	}
+	if r.mergedBuckets == nil {
+		return false
+	}
+	_, ok := r.mergedBuckets[childBucket]
+	return ok
+}
+
+func (r *coarseRollup) markMerged(parentBucket, childBucket int64) {
+	if slot, ok := r.childSlot(parentBucket, childBucket); ok {
+		r.mergedMask |= 1 << slot
+		return
+	}
+	if r.mergedBuckets == nil {
+		r.mergedBuckets = make(map[int64]struct{})
+	}
+	r.mergedBuckets[childBucket] = struct{}{}
 }
 
 type closedCoarseRollup struct {
-	key      coarseRollupKey
-	bucket   *rollupBucket
-	higher   []time.Duration
-	children map[rollupKey]*rollupBucket
+	key           coarseRollupKey
+	bucket        *rollupBucket
+	higher        []time.Duration
+	children      map[rollupKey]*rollupBucket
+	acc           *rollupBucket
+	childInterval time.Duration
+	mergedMask    uint64
+	mergedBuckets map[int64]struct{}
 }
 
 func (s *Store) addMinuteParents(metricName string, policy RollupPolicy, minute map[rollupKey]*rollupBucket, now time.Time) {
@@ -59,15 +105,16 @@ func (s *Store) addMinuteParents(metricName string, policy RollupPolicy, minute 
 	for _, tier := range policy.Tiers[2:] {
 		higher = append(higher, tier.Interval)
 	}
-	s.addCoarseChildren(metricName, interval, higher, eligible)
+	s.addCoarseChildren(metricName, interval, higher, eligible, false, 0)
 }
 
-func (s *Store) addCoarseChildren(metricName string, interval time.Duration, higher []time.Duration, children map[rollupKey]*rollupBucket) {
+func (s *Store) addCoarseChildren(metricName string, interval time.Duration, higher []time.Duration, children map[rollupKey]*rollupBucket, immutable bool, childInterval time.Duration) {
 	if interval <= 0 || len(children) == 0 {
 		return
 	}
 	s.coarseMu.Lock()
 	defer s.coarseMu.Unlock()
+	compression := s.rollupPolicy().compression()
 	for childKey, child := range children {
 		parentKey := coarseRollupKey{
 			metricName: metricName,
@@ -76,6 +123,32 @@ func (s *Store) addCoarseChildren(metricName string, interval time.Duration, hig
 				entityID: childKey.entityID, tagsHash: childKey.tagsHash, labelsHash: childKey.labelsHash,
 				bucket: bucketStartMillis(childKey.bucket, interval.Milliseconds()),
 			},
+		}
+		if immutable {
+			if child == nil || child.count == 0 {
+				continue
+			}
+			parent := s.coarse[parentKey]
+			if parent == nil {
+				parent = &coarseRollup{
+					higher:        append([]time.Duration(nil), higher...),
+					childInterval: childInterval,
+					acc:           newRollupBucket(compression),
+				}
+				s.coarse[parentKey] = parent
+				s.noteCoarseCloseLocked(parentKey)
+			}
+			if parent.isMerged(parentKey.bucket, childKey.bucket) {
+				continue
+			}
+			if parent.acc.count == 0 {
+				parent.acc.tagsHash, parent.acc.tagsJSON = child.tagsHash, child.tagsJSON
+				parent.acc.labelsHash, parent.acc.labelsJSON = child.labelsHash, child.labelsJSON
+			}
+			parent.acc.mergeStored(child)
+			parent.acc.compactDigest()
+			parent.markMerged(parentKey.bucket, childKey.bucket)
+			continue
 		}
 		if child == nil || child.count == 0 {
 			// A late raw replacement can move an observation to a different
@@ -98,7 +171,9 @@ func (s *Store) addCoarseChildren(metricName string, interval time.Duration, hig
 			s.coarse[parentKey] = parent
 			s.noteCoarseCloseLocked(parentKey)
 		}
-		parent.children[childKey] = child.clone(true)
+		cloned := child.clone(true)
+		cloned.compactDigest()
+		parent.children[childKey] = cloned
 	}
 }
 
@@ -139,7 +214,7 @@ func (s *Store) flushClosedCoarseRollupsUnderView(ctx context.Context, now time.
 			}
 			s.addCoarseChildren(item.key.metricName, item.higher[0], item.higher[1:], map[rollupKey]*rollupBucket{
 				item.key.rollupKey: item.bucket,
-			})
+			}, true, item.key.interval)
 		}
 	}
 }
@@ -196,6 +271,22 @@ func (s *Store) takeClosedCoarseRollups(now time.Time) []closedCoarseRollup {
 		if key.interval != interval || coarseCloseAt(key) > nowMilli {
 			continue
 		}
+		if parent.acc != nil {
+			if parent.acc.count != 0 {
+				parent.acc.compactDigest()
+				closed = append(closed, closedCoarseRollup{
+					key:           key,
+					bucket:        parent.acc,
+					higher:        append([]time.Duration(nil), parent.higher...),
+					acc:           parent.acc,
+					childInterval: parent.childInterval,
+					mergedMask:    parent.mergedMask,
+					mergedBuckets: parent.mergedBuckets,
+				})
+			}
+			delete(s.coarse, key)
+			continue
+		}
 		bucket := newRollupBucket(s.rollupPolicy().compression())
 		childKeys := make([]rollupKey, 0, len(parent.children))
 		for childKey := range parent.children {
@@ -206,6 +297,7 @@ func (s *Store) takeClosedCoarseRollups(now time.Time) []closedCoarseRollup {
 			bucket.mergeStored(parent.children[childKey])
 		}
 		if bucket.count != 0 {
+			bucket.compactDigest()
 			bucket.tagsHash, bucket.tagsJSON = key.tagsHash, parent.children[childKeys[0]].tagsJSON
 			bucket.labelsHash, bucket.labelsJSON = key.labelsHash, parent.children[childKeys[0]].labelsJSON
 			closed = append(closed, closedCoarseRollup{
@@ -239,8 +331,12 @@ func (s *Store) restoreClosedCoarseRollups(closed []closedCoarseRollup) {
 		}
 		s.noteCoarseCloseLocked(item.key)
 		s.coarse[item.key] = &coarseRollup{
-			higher:   append([]time.Duration(nil), item.higher...),
-			children: item.children,
+			higher:        append([]time.Duration(nil), item.higher...),
+			children:      item.children,
+			acc:           item.acc,
+			childInterval: item.childInterval,
+			mergedMask:    item.mergedMask,
+			mergedBuckets: item.mergedBuckets,
 		}
 	}
 }
@@ -387,7 +483,6 @@ func (s *Store) hydrateUnsealedCoarseRollups(ctx context.Context, now time.Time)
 	now = now.UTC()
 	nowMilli := now.UnixMilli()
 	graceMilli := coarseRollupGrace.Milliseconds()
-	compression := policy.compression()
 	restored := 0
 
 	for tierIdx := 1; tierIdx < len(policy.Tiers); tierIdx++ {
@@ -521,7 +616,7 @@ func (s *Store) hydrateUnsealedCoarseRollups(ctx context.Context, now time.Time)
 				rows.Close()
 				return restored, err
 			}
-			d, err := digestFromRollup(count, minVal, maxVal, digestBytes, compression)
+			d, err := digestFromRollupLazy(count, minVal, maxVal, digestBytes)
 			if err != nil {
 				rows.Close()
 				return restored, err
@@ -545,7 +640,7 @@ func (s *Store) hydrateUnsealedCoarseRollups(ctx context.Context, now time.Time)
 			}
 			s.addCoarseChildren(metricName, coarseInterval, higher, map[rollupKey]*rollupBucket{
 				childKey: child,
-			})
+			}, tierIdx >= 2, fineInterval)
 			restored++
 		}
 		if err := rows.Err(); err != nil {
@@ -629,6 +724,22 @@ func (s *Store) deleteCoarseRollupsMatching(metricName, entityID string, tags ma
 			continue
 		}
 		parent := s.coarse[key]
+		if parent.acc != nil {
+			if len(tags) == 0 {
+				deleted++
+				delete(s.coarse, key)
+				continue
+			}
+			_, matched, err := matchRawTags(parent.acc.tagsJSON, tags)
+			if err != nil {
+				return deleted, err
+			}
+			if matched {
+				delete(s.coarse, key)
+				deleted++
+			}
+			continue
+		}
 		if len(tags) == 0 {
 			deleted += int64(len(parent.children))
 			delete(s.coarse, key)

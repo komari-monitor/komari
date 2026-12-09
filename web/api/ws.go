@@ -77,14 +77,16 @@ func GetClients(c *gin.Context) {
 		}
 
 		//过往节点数据信息
-		for key, report := range agent_runtime.GetLatestReport() {
+		agent_runtime.CopyLatestReportsInto(resp.Data, func(key string) bool {
 			if !isLogin && hiddenMap[key] {
-				continue
+				return false
 			}
 			if uuID != "" && key != uuID {
-				continue
+				return false
 			}
-
+			return true
+		})
+		for key, report := range resp.Data {
 			report.UUID = "" // 不暴露 uuid
 			traffic := trafficledger.ResolveDisplay(key, report.Network.TotalUp, report.Network.TotalDown)
 			report.Network.TotalUp = traffic.Up
@@ -92,7 +94,7 @@ func GetClients(c *gin.Context) {
 			if report.CPU.Usage == 0 {
 				report.CPU.Usage = 0.01
 			}
-			resp.Data[key] = *report
+			resp.Data[key] = report
 		}
 
 		if err := conn.WriteJSON(gin.H{"status": "success", "data": resp}); err != nil {

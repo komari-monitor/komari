@@ -91,6 +91,21 @@ func (s *Store) CheckpointWAL(ctx context.Context) error {
 	return sqliteCheckpoint(ctx, s.db)
 }
 
+// ShrinkMemory asks SQLite to release as much heap page cache memory as
+// possible from the primary connection. Non-SQLite backends ignore this call.
+func (s *Store) ShrinkMemory(ctx context.Context) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.db == nil {
+		return ErrClosed
+	}
+	if s.cfg.Driver != DriverSQLite {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, "PRAGMA shrink_memory")
+	return err
+}
+
 // ReclaimSpace performs the backend-specific blocking operation that returns
 // unused database pages to the filesystem. It serializes against other
 // maintenance calls and keeps Close from closing the pool mid-operation.
@@ -130,7 +145,11 @@ func (s *Store) ReclaimSpace(ctx context.Context) error {
 		}
 		// VACUUM itself can populate the WAL; truncate it again so the reported
 		// physical size reflects the completed reclamation.
-		return sqliteCheckpoint(ctx, s.db)
+		if err := sqliteCheckpoint(ctx, s.db); err != nil {
+			return err
+		}
+		_, _ = s.db.ExecContext(ctx, "PRAGMA shrink_memory")
+		return nil
 	case DriverMySQL:
 		query, err := managedReclaimQuery(s.cfg.Driver, s.tables)
 		if err != nil {

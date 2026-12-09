@@ -1,8 +1,8 @@
 package github
 
 import (
+	"github.com/komari-monitor/komari/internal/ttlcache"
 	"github.com/komari-monitor/komari/web/oauth/factory"
-	"github.com/patrickmn/go-cache"
 )
 
 func init() {
@@ -13,7 +13,7 @@ func init() {
 
 type Github struct {
 	Addition
-	stateCache *cache.Cache // 用于存储state和用户信息的映射
+	stateCache *ttlcache.Cache[string, bool] // 用于存储state和用户信息的映射
 }
 
 type Addition struct {

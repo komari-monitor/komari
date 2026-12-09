@@ -6,7 +6,7 @@ import (
 
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/internal/trafficledger"
-	cache "github.com/patrickmn/go-cache"
+	"github.com/komari-monitor/komari/internal/ttlcache"
 )
 
 func TestTrafficAlertTTLTracksServerCycle(t *testing.T) {
@@ -17,8 +17,8 @@ func TestTrafficAlertTTLTracksServerCycle(t *testing.T) {
 	if got := trafficAlertTTL(trafficledger.ModeManual, nil); got != 0 {
 		t.Fatalf("manual alert TTL = %s, want no expiration", got)
 	}
-	if got := trafficAlertTTL(trafficledger.ModeAgent, nil); got != cache.DefaultExpiration {
-		t.Fatalf("agent alert TTL = %s, want compatibility expiration %s", got, cache.DefaultExpiration)
+	if got := trafficAlertTTL(trafficledger.ModeAgent, nil); got != ttlcache.DefaultExpiration {
+		t.Fatalf("agent alert TTL = %s, want compatibility expiration %s", got, ttlcache.DefaultExpiration)
 	}
 }
 
