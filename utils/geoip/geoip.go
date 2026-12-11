@@ -110,6 +110,18 @@ func InitGeoIp() {
 			CurrentProvider = &EmptyProvider{}
 			logger.Warn("geoip", "failed to initialize IPInfo service; using EmptyProvider")
 		}
+	case "internetdata":
+		NewCurrentProvider, err := NewInternetDataService()
+		if err != nil {
+			logger.Error("geoip", "failed to initialize InternetData service", "error", err)
+		}
+		if NewCurrentProvider != nil {
+			CurrentProvider = NewCurrentProvider
+			logger.Info("geoip", "using GeoIP provider", "provider", "internetdata.io")
+		} else {
+			CurrentProvider = &EmptyProvider{}
+			logger.Warn("geoip", "failed to initialize InternetData service; using EmptyProvider")
+		}
 	default:
 		CurrentProvider = &EmptyProvider{}
 	}
