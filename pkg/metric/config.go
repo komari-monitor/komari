@@ -111,6 +111,12 @@ type SQLiteOptions struct {
 	// 单主连接的同时提升读取吞吐。0（默认值）表示所有调用共享单个主连接池，
 	// 保留之前的单连接行为。
 	ReadPoolSize int
+	// ReadPoolCacheSizeKB overrides CacheSizeKB for connections in ReadPool.
+	// 0 falls back to CacheSizeKB.
+	ReadPoolCacheSizeKB int
+	// ReadPoolConnMaxIdleTime closes idle ReadPool connections after d so
+	// SQLite C-heap page caches can be released when no history queries run.
+	ReadPoolConnMaxIdleTime time.Duration
 }
 
 // SQLitePerformanceProfile names SQLite durability and performance presets.
@@ -156,8 +162,8 @@ func DefaultConfig(driver Driver, dsn string) Config {
 		ConnMaxLifetime: time.Hour,
 		ConnectTimeout:  10 * time.Second,
 		SQLite: SQLiteOptions{
-			PerformanceProfile:    SQLiteProfileBalanced,
-			BusyTimeout:           5 * time.Second,
+			PerformanceProfile: SQLiteProfileBalanced,
+			BusyTimeout:        5 * time.Second,
 			// 16 MB per connection: the rollup read plans walk one time range at a
 			// time, and a small page cache turns that walk into repeated pager
 			// fetches. Override with WithSQLiteCacheSizeKB when memory is tighter.
@@ -410,6 +416,20 @@ func WithSQLiteJournalSizeLimit(bytes int64) Option {
 func WithSQLiteReadPool(n int) Option {
 	return func(c *Config) {
 		c.SQLite.ReadPoolSize = n
+	}
+}
+
+// WithSQLiteReadPoolCacheSizeKB sets the SQLite page cache size in KB for ReadPool connections.
+func WithSQLiteReadPoolCacheSizeKB(kb int) Option {
+	return func(c *Config) {
+		c.SQLite.ReadPoolCacheSizeKB = kb
+	}
+}
+
+// WithSQLiteReadPoolConnMaxIdleTime sets the maximum idle time for ReadPool connections.
+func WithSQLiteReadPoolConnMaxIdleTime(d time.Duration) Option {
+	return func(c *Config) {
+		c.SQLite.ReadPoolConnMaxIdleTime = d
 	}
 }
 

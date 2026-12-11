@@ -12,14 +12,14 @@ import (
 	messageevent "github.com/komari-monitor/komari/database/models/messageEvent"
 	"github.com/komari-monitor/komari/internal/config"
 	"github.com/komari-monitor/komari/internal/trafficledger"
+	"github.com/komari-monitor/komari/internal/ttlcache"
 	logger "github.com/komari-monitor/komari/utils/log"
 	"github.com/komari-monitor/komari/utils/messageSender"
 	agent_runtime "github.com/komari-monitor/komari/web/agent"
-	cache "github.com/patrickmn/go-cache"
 )
 
 // trafficCache 按客户端和流量周期记录已触发的阈值步进，避免重复提醒。
-var trafficCache = cache.New(30*24*time.Hour, time.Hour)
+var trafficCache = ttlcache.New[string, int](30 * 24 * time.Hour)
 
 // CheckTraffic 检查各客户端流量使用情况，并在达到阈值和每 +5% 时提醒一次；
 // 由外部调度器每分钟调用一次。
@@ -58,8 +58,7 @@ func CheckTraffic() {
 		}
 
 		key := trafficAlertCacheKey(c.UUID, trafficCycleKey(traffic))
-		last, _ := trafficCache.Get(key)
-		lastStep, _ := last.(int)
+		lastStep, _ := trafficCache.Get(key)
 
 		// 当检测到当前进度小于历史记录时，说明流量已重置，将基准归零
 		if curStep < lastStep {
@@ -130,7 +129,7 @@ func SyncTrafficAlertStep(uuid, cycleKey string, step int, expiration ...time.Du
 	if uuid == "" || cycleKey == "" {
 		return
 	}
-	ttl := cache.DefaultExpiration
+	ttl := ttlcache.DefaultExpiration
 	if len(expiration) > 0 {
 		ttl = expiration[0]
 	}
@@ -139,7 +138,7 @@ func SyncTrafficAlertStep(uuid, cycleKey string, step int, expiration ...time.Du
 
 func trafficAlertTTL(mode string, cycleEnd *time.Time) time.Duration {
 	if mode == trafficledger.ModeAgent {
-		return cache.DefaultExpiration
+		return ttlcache.DefaultExpiration
 	}
 	if cycleEnd == nil {
 		return 0
@@ -154,11 +153,9 @@ func trafficAlertTTL(mode string, cycleEnd *time.Time) time.Duration {
 // ResetTrafficAlertState clears all cached threshold steps for one client.
 func ResetTrafficAlertState(uuid string) {
 	prefix := "traffic:" + uuid + ":"
-	for key := range trafficCache.Items() {
-		if strings.HasPrefix(key, prefix) {
-			trafficCache.Delete(key)
-		}
-	}
+	trafficCache.DeleteFunc(func(key string) bool {
+		return strings.HasPrefix(key, prefix)
+	})
 }
 
 func computeUsedByType(t string, up, down int64) int64 {

@@ -279,7 +279,11 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	// reopened as a second pool (each connection is a separate memory db), and a
 	// caller-supplied *sql.DB owns its own pooling.
 	if cfg.Driver == DriverSQLite && cfg.SQLite.ReadPoolSize > 1 && cfg.DB == nil && !isMemoryDSN(cfg.DSN) {
-		readDB, err := sqlitetune.Open(cfg.DSN, sqliteTuneOptions(cfg.SQLite))
+		readSQLiteOpts := cfg.SQLite
+		if readSQLiteOpts.ReadPoolCacheSizeKB > 0 {
+			readSQLiteOpts.CacheSizeKB = readSQLiteOpts.ReadPoolCacheSizeKB
+		}
+		readDB, err := sqlitetune.Open(cfg.DSN, sqliteTuneOptions(readSQLiteOpts))
 		if err != nil {
 			if s.ownedDB {
 				_ = s.db.Close()
@@ -290,6 +294,9 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		readDB.SetMaxIdleConns(cfg.SQLite.ReadPoolSize)
 		if cfg.ConnMaxLifetime > 0 {
 			readDB.SetConnMaxLifetime(cfg.ConnMaxLifetime)
+		}
+		if cfg.SQLite.ReadPoolConnMaxIdleTime > 0 {
+			readDB.SetConnMaxIdleTime(cfg.SQLite.ReadPoolConnMaxIdleTime)
 		}
 		if err := readDB.PingContext(pingCtx); err != nil {
 			_ = readDB.Close()

@@ -104,6 +104,75 @@ type rawSeries struct {
 	compressed  compressedRawSamples
 }
 
+func (s *rawSeries) internLabel(hash, canonical string) uint32 {
+	if len(s.labelHashes) == 0 {
+		if hash == emptyTagsHash {
+			return 0
+		}
+		if s.empty() {
+			s.labelHashes = []string{hash}
+			s.labelsJSON = []string{canonical}
+			s.labelIDs = map[string]uint32{hash: 0}
+			return 0
+		}
+		// Existing samples implicitly used labelID == 0 for emptyTagsHash.
+		s.labelHashes = []string{emptyTagsHash, hash}
+		s.labelsJSON = []string{emptyTagsJSON, canonical}
+		s.labelIDs = map[string]uint32{emptyTagsHash: 0, hash: 1}
+		return 1
+	}
+	if s.labelIDs == nil {
+		s.labelIDs = make(map[string]uint32, len(s.labelHashes))
+		for i, h := range s.labelHashes {
+			s.labelIDs[h] = uint32(i)
+		}
+	}
+	if id, ok := s.labelIDs[hash]; ok {
+		return id
+	}
+	id := uint32(len(s.labelsJSON))
+	s.labelIDs[hash] = id
+	s.labelHashes = append(s.labelHashes, hash)
+	s.labelsJSON = append(s.labelsJSON, canonical)
+	return id
+}
+
+func (s *rawSeries) labelHashAt(id uint32) string {
+	if len(s.labelHashes) == 0 {
+		return emptyTagsHash
+	}
+	return s.labelHashes[id]
+}
+
+func (s *rawSeries) labelJSONAt(id uint32) string {
+	if len(s.labelsJSON) == 0 {
+		return emptyTagsJSON
+	}
+	return s.labelsJSON[id]
+}
+
+func (s *rawSeries) lookupLabelJSON(hash string) (string, bool) {
+	if len(s.labelHashes) == 0 {
+		if hash == emptyTagsHash {
+			return emptyTagsJSON, true
+		}
+		return "", false
+	}
+	if s.labelIDs != nil {
+		id, ok := s.labelIDs[hash]
+		if !ok {
+			return "", false
+		}
+		return s.labelsJSON[id], true
+	}
+	for i, h := range s.labelHashes {
+		if h == hash {
+			return s.labelsJSON[i], true
+		}
+	}
+	return "", false
+}
+
 // preparedMetricPoint holds the compact dictionary keys shared by the raw
 // writer and the in-memory minute accumulator.
 type preparedMetricPoint struct {
@@ -163,14 +232,17 @@ func (s *Store) writeRawPointsAt(points []preparedMetricPoint, now time.Time) ma
 	now = now.UTC()
 	directCutoff := now.Add(-directRawRetention).UnixMilli()
 	rawCutoff := rawMemoryCutoff(now)
-	rebuild := make(map[hotRollupKey]struct{})
-	dirtyLabels := make(map[*rawSeries]struct{})
+	var rebuild map[hotRollupKey]struct{}
+	var dirtyLabels map[*rawSeries]struct{}
 	s.rawMu.Lock()
 	defer s.rawMu.Unlock()
 	// Age only the series this batch touches, so a write costs O(points)
 	// rather than O(all series). Idle series are aged by trimRawWindow; raw
 	// readers clamp visibility by wall time, so that lag is not observable.
-	aged := make(map[*rawSeries]struct{})
+	var aged map[*rawSeries]struct{}
+	if len(points) > 1 {
+		aged = make(map[*rawSeries]struct{}, len(points))
+	}
 	for _, point := range points {
 		if point.timestamp < rawCutoff {
 			continue
@@ -178,7 +250,11 @@ func (s *Store) writeRawPointsAt(points []preparedMetricPoint, now time.Time) ma
 		key := rawSeriesKey{metricName: point.metricName, entityID: point.entityID, tagsHash: point.tagsHash}
 		series := s.raw[key]
 		if series != nil {
-			if _, ok := aged[series]; !ok {
+			alreadyAged := false
+			if aged != nil {
+				_, alreadyAged = aged[series]
+			}
+			if !alreadyAged {
 				compressRawSeries(series, directCutoff)
 				pruneRawSeries(series, rawCutoff)
 				if series.empty() {
@@ -188,25 +264,30 @@ func (s *Store) writeRawPointsAt(points []preparedMetricPoint, now time.Time) ma
 			}
 		}
 		if series == nil {
-			series = &rawSeries{tagsJSON: point.tagsJSON, labelIDs: make(map[string]uint32)}
+			series = &rawSeries{tagsJSON: point.tagsJSON}
 			s.raw[key] = series
 		}
-		aged[series] = struct{}{}
-		labelID, ok := series.labelIDs[point.labelsHash]
-		if !ok {
-			labelID = uint32(len(series.labelsJSON))
-			series.labelIDs[point.labelsHash] = labelID
-			series.labelHashes = append(series.labelHashes, point.labelsHash)
-			series.labelsJSON = append(series.labelsJSON, point.labelsJSON)
+		if aged != nil {
+			aged[series] = struct{}{}
 		}
+		labelID := series.internLabel(point.labelsHash, point.labelsJSON)
 		sample := rawSample{timestamp: point.timestamp, value: point.value, labelID: labelID}
 		if point.timestamp < directCutoff {
 			old, replaced := series.replaceCompressed(sample)
 			if replaced {
-				markRawRebuild(rebuild, point, series.labelHashes[old.labelID])
+				if rebuild == nil {
+					rebuild = make(map[hotRollupKey]struct{})
+				}
+				markRawRebuild(rebuild, point, series.labelHashAt(old.labelID))
 				if old.labelID != sample.labelID {
+					if dirtyLabels == nil {
+						dirtyLabels = make(map[*rawSeries]struct{})
+					}
 					dirtyLabels[series] = struct{}{}
 				}
+			}
+			if rebuild == nil {
+				rebuild = make(map[hotRollupKey]struct{})
 			}
 			markRawRebuild(rebuild, point, point.labelsHash)
 			continue
@@ -216,10 +297,16 @@ func (s *Store) writeRawPointsAt(points []preparedMetricPoint, now time.Time) ma
 		})
 		if index < len(series.samples) && series.samples[index].timestamp == point.timestamp {
 			old := series.samples[index]
-			markRawRebuild(rebuild, point, series.labelHashes[old.labelID])
+			if rebuild == nil {
+				rebuild = make(map[hotRollupKey]struct{})
+			}
+			markRawRebuild(rebuild, point, series.labelHashAt(old.labelID))
 			markRawRebuild(rebuild, point, point.labelsHash)
 			series.samples[index] = sample
 			if old.labelID != sample.labelID {
+				if dirtyLabels == nil {
+					dirtyLabels = make(map[*rawSeries]struct{})
+				}
 				dirtyLabels[series] = struct{}{}
 			}
 			continue
@@ -400,7 +487,7 @@ func rawSampleLabels(series *rawSeries, labels map[uint32]map[string]string, lab
 	if labelMap := labels[labelID]; labelMap != nil {
 		return labelMap, nil
 	}
-	labelMap, err := decodeMapString(series.labelsJSON[labelID])
+	labelMap, err := decodeMapString(series.labelJSONAt(labelID))
 	if err != nil {
 		return nil, err
 	}
@@ -707,7 +794,15 @@ func appendUvarint(dst []byte, value uint64) []byte {
 }
 
 func compactRawLabels(series *rawSeries) {
-	if len(series.labelHashes) <= 1 {
+	if len(series.labelHashes) == 0 {
+		return
+	}
+	if len(series.labelHashes) == 1 {
+		if series.labelHashes[0] == emptyTagsHash {
+			series.labelHashes = nil
+			series.labelsJSON = nil
+			series.labelIDs = nil
+		}
 		return
 	}
 	used := make([]bool, len(series.labelHashes))
@@ -719,12 +814,32 @@ func compactRawLabels(series *rawSeries) {
 		used[sample.labelID] = true
 	}
 	usedCount := 0
-	for _, keep := range used {
+	keptOldID := -1
+	for i, keep := range used {
 		if keep {
 			usedCount++
+			keptOldID = i
 		}
 	}
 	if usedCount == len(used) {
+		return
+	}
+	if usedCount == 0 || (usedCount == 1 && series.labelHashes[keptOldID] == emptyTagsHash) {
+		if series.compressed.count > 0 {
+			decoder = newRawSampleDecoder(series.compressed)
+			compressed := newCompressedRawSamples(len(series.compressed.data))
+			for sample, more := decoder.next(); more; sample, more = decoder.next() {
+				sample.labelID = 0
+				compressed.appendSample(sample)
+			}
+			series.compressed = compressed
+		}
+		for i := range series.samples {
+			series.samples[i].labelID = 0
+		}
+		series.labelHashes = nil
+		series.labelsJSON = nil
+		series.labelIDs = nil
 		return
 	}
 	remap := make([]uint32, len(used))

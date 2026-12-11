@@ -173,10 +173,23 @@ func (m *Manager) OnClose(info *connection.ConnInfo) {
 }
 
 // wsHooksFor returns the hooks of one ws kind whose matcher matches the
-// connection path, in registration order.
+// connection path, in registration order, without mutating the snapshot slice.
 func (m *Manager) wsHooksFor(kind hookKind, path string) []*hookEntry {
 	all := m.hooksOf(kind)
-	kept := all[:0]
+	if len(all) == 0 {
+		return nil
+	}
+	allMatch := true
+	for _, h := range all {
+		if h.matcher != nil && !h.matcher.matchesPath(path) {
+			allMatch = false
+			break
+		}
+	}
+	if allMatch {
+		return all
+	}
+	kept := make([]*hookEntry, 0, len(all))
 	for _, h := range all {
 		if h.matcher == nil || h.matcher.matchesPath(path) {
 			kept = append(kept, h)

@@ -1,6 +1,7 @@
 package require
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
@@ -10,7 +11,6 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
-	"text/template"
 
 	"github.com/Calcium-Ion/moejs"
 	"github.com/Calcium-Ion/moejs/engine"
@@ -195,7 +195,11 @@ func (r *Registry) getCompiledSource(p string) (*moejs.Script, error) {
 		s := string(buf)
 
 		if filepath.Ext(p) == ".json" {
-			s = "module.exports = JSON.parse('" + template.JSEscapeString(s) + "')"
+			encoded, err := json.Marshal(s)
+			if err != nil {
+				return nil, err
+			}
+			s = "module.exports = JSON.parse(" + string(encoded) + ")"
 		}
 
 		source := "(function(exports,require,module,__filename,__dirname){" + s + "\n})"

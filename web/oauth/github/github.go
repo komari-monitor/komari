@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/komari-monitor/komari/internal/ttlcache"
 	"github.com/komari-monitor/komari/utils"
 	"github.com/komari-monitor/komari/web/oauth/factory"
-	"github.com/patrickmn/go-cache"
 )
 
 func (g *Github) GetName() string {
@@ -29,7 +29,7 @@ func (g *Github) GetAuthorizationURL(_ string) (string, string) {
 		url.QueryEscape(g.Addition.ClientId),
 		url.QueryEscape(state),
 	)
-	g.stateCache.Set(state, true, cache.NoExpiration)
+	g.stateCache.Set(state, true, ttlcache.DefaultExpiration)
 	return authURL, state
 }
 func (g *Github) OnCallback(ctx *gin.Context, state string, query map[string]string, _ string) (factory.OidcCallback, error) {
@@ -94,7 +94,7 @@ func (g *Github) OnCallback(ctx *gin.Context, state string, query map[string]str
 	return factory.OidcCallback{UserId: fmt.Sprintf("%d", githubUser.ID)}, nil
 }
 func (g *Github) Init() error {
-	g.stateCache = cache.New(time.Minute*5, time.Minute*10)
+	g.stateCache = ttlcache.New[string, bool](time.Minute * 5)
 	return nil
 }
 func (g *Github) Destroy() error {

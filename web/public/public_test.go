@@ -2,12 +2,14 @@ package public
 
 import (
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/internal/config"
@@ -172,5 +174,141 @@ func TestStaticRestrictedDoesNotServeCustomAssetOverride(t *testing.T) {
 	}
 	if strings.Contains(string(indexBody), `vite-plugin-pwa:register-sw`) {
 		t.Fatal("restricted index still registers a service worker")
+	}
+}
+
+func TestPrepareDefaultDistWarmSkipAndRepair(t *testing.T) {
+	dir := t.TempDir()
+	oldDir := defaultDistCacheDir
+	defaultDistCacheDir = dir
+	t.Cleanup(func() { defaultDistCacheDir = oldDir })
+
+	if err := PrepareDefaultDist(); err != nil {
+		t.Fatalf("cold PrepareDefaultDist() error = %v", err)
+	}
+	stampPath := filepath.Join(dir, distStampFile)
+	stampBytes, err := os.ReadFile(stampPath)
+	if err != nil || len(stampBytes) == 0 {
+		t.Fatalf("expected non-empty %s after cold extract, got err=%v", distStampFile, err)
+	}
+
+	// Sentinel file in cache dir proves warm PrepareDefaultDist skips os.RemoveAll + re-extract.
+	sentinel := filepath.Join(dir, ".warm-sentinel")
+	if err := os.WriteFile(sentinel, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := PrepareDefaultDist(); err != nil {
+		t.Fatalf("warm PrepareDefaultDist() error = %v", err)
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("warm PrepareDefaultDist() unexpectedly re-extracted (sentinel missing: %v)", err)
+	}
+
+	// Removing index.html must force re-extraction even when stamp matches.
+	if err := os.Remove(filepath.Join(dir, IndexFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := PrepareDefaultDist(); err != nil {
+		t.Fatalf("repair PrepareDefaultDist() error = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, IndexFile)); err != nil {
+		t.Fatalf("expected index.html restored after repair: %v", err)
+	}
+	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+		t.Fatalf("expected re-extraction to clean old dir, sentinel err=%v", err)
+	}
+
+	// Mismatched stamp must also trigger re-extraction.
+	if err := os.WriteFile(sentinel, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stampPath, []byte("stale-stamp"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := PrepareDefaultDist(); err != nil {
+		t.Fatalf("mismatch PrepareDefaultDist() error = %v", err)
+	}
+	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+		t.Fatalf("expected stale stamp to trigger re-extraction, sentinel err=%v", err)
+	}
+}
+
+func TestStaticServeContentHeadersAnd304(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldDir := defaultDistCacheDir
+	distDir := extractSharedDist(t)
+	defaultDistCacheDir = distDir
+	t.Cleanup(func() { defaultDistCacheDir = oldDir })
+	t.Chdir(t.TempDir())
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open config db: %v", err)
+	}
+	config.SetDb(db)
+
+	r := gin.New()
+	Static(r.Group("/"), func(handlers ...gin.HandlerFunc) {
+		r.NoRoute(handlers...)
+	})
+
+	assetPath := findLargestJSAsset(t, distDir)
+	req := httptest.NewRequest(http.MethodGet, assetPath, nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s status = %d, want 200", assetPath, rec.Code)
+	}
+	if gotCC := rec.Header().Get("Cache-Control"); gotCC != "public, max-age=31536000, immutable" {
+		t.Fatalf("hashed asset Cache-Control = %q, want immutable", gotCC)
+	}
+	lastMod := rec.Header().Get("Last-Modified")
+	if lastMod == "" {
+		t.Fatal("expected Last-Modified header from http.ServeContent")
+	}
+
+	// Conditional request with If-Modified-Since must return 304 Not Modified.
+	condReq := httptest.NewRequest(http.MethodGet, assetPath, nil)
+	condReq.Header.Set("If-Modified-Since", lastMod)
+	condRec := httptest.NewRecorder()
+	r.ServeHTTP(condRec, condReq)
+	if condRec.Code != http.StatusNotModified {
+		t.Fatalf("conditional GET %s status = %d, want 304", assetPath, condRec.Code)
+	}
+
+	// index.html must NOT have immutable Cache-Control.
+	idxReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	idxRec := httptest.NewRecorder()
+	r.ServeHTTP(idxRec, idxReq)
+	if idxRec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", idxRec.Code)
+	}
+	if cc := idxRec.Header().Get("Cache-Control"); strings.Contains(cc, "immutable") {
+		t.Fatalf("index.html unexpectedly marked immutable: %q", cc)
+	}
+
+	// Custom theme override must NOT get immutable Cache-Control.
+	customAsset := filepath.Join("data", "theme", "mytheme", "dist", "assets")
+	if err := os.MkdirAll(customAsset, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customAsset, "custom-123.js"), []byte("console.log(1);"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.Set(config.ThemeKey, "mytheme"); err != nil {
+		t.Fatal(err)
+	}
+	custReq := httptest.NewRequest(http.MethodGet, "/assets/custom-123.js", nil)
+	custRec := httptest.NewRecorder()
+	r.ServeHTTP(custRec, custReq)
+	if custRec.Code != http.StatusOK {
+		t.Fatalf("custom theme asset status = %d, want 200", custRec.Code)
+	}
+	if cc := custRec.Header().Get("Cache-Control"); strings.Contains(cc, "immutable") {
+		t.Fatalf("custom theme override unexpectedly marked immutable: %q", cc)
+	}
+	// Sanity check: Last-Modified parses as HTTP time.
+	if _, err := time.Parse(http.TimeFormat, lastMod); err != nil {
+		t.Fatalf("invalid Last-Modified %q: %v", lastMod, err)
 	}
 }

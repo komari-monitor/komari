@@ -130,9 +130,22 @@ func (h *hookEntry) matches(r *http.Request) bool {
 	return h.matcher == nil || h.matcher.matches(r)
 }
 
-// filterHooks drops the hooks whose matcher does not match the request.
+// filterHooks returns the hooks matching the request without mutating hooks.
 func filterHooks(hooks []*hookEntry, r *http.Request) []*hookEntry {
-	kept := hooks[:0]
+	if len(hooks) == 0 {
+		return nil
+	}
+	allMatch := true
+	for _, hook := range hooks {
+		if !hook.matches(r) {
+			allMatch = false
+			break
+		}
+	}
+	if allMatch {
+		return hooks
+	}
+	kept := make([]*hookEntry, 0, len(hooks))
 	for _, hook := range hooks {
 		if hook.matches(r) {
 			kept = append(kept, hook)

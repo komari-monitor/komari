@@ -62,3 +62,25 @@ func TestSQLiteInDirBuildsFileConfig(t *testing.T) {
 		t.Fatalf("unexpected sqlite dir dsn: %q", cfg.DSN)
 	}
 }
+
+func TestSQLiteReadPoolCacheAndIdleOptions(t *testing.T) {
+	cfg := SQLite(
+		"file:metrics.db?mode=rwc",
+		WithSQLiteCacheSizeKB(4*1024),
+		WithSQLiteReadPool(2),
+		WithSQLiteReadPoolCacheSizeKB(2*1024),
+		WithSQLiteReadPoolConnMaxIdleTime(3*time.Minute),
+	)
+	if cfg.SQLite.CacheSizeKB != 4*1024 {
+		t.Fatalf("CacheSizeKB = %d, want 4096", cfg.SQLite.CacheSizeKB)
+	}
+	if cfg.SQLite.ReadPoolSize != 2 {
+		t.Fatalf("ReadPoolSize = %d, want 2", cfg.SQLite.ReadPoolSize)
+	}
+	if cfg.SQLite.ReadPoolCacheSizeKB != 2*1024 {
+		t.Fatalf("ReadPoolCacheSizeKB = %d, want 2048", cfg.SQLite.ReadPoolCacheSizeKB)
+	}
+	if cfg.SQLite.ReadPoolConnMaxIdleTime != 3*time.Minute {
+		t.Fatalf("ReadPoolConnMaxIdleTime = %s, want 3m", cfg.SQLite.ReadPoolConnMaxIdleTime)
+	}
+}

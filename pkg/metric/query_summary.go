@@ -37,8 +37,12 @@ func (b *queryRollupSummary) merge(count int64, sum, sumSq, min, max, firstVal f
 	b.count += count
 	b.sum += sum
 	b.sumSq += sumSq
-	if includeDigest && digest != nil {
-		b.digest.Merge(digest)
+	if includeDigest && b.digest != nil {
+		if digest != nil {
+			b.digest.Merge(digest)
+		} else if min == max {
+			b.digest.Add(min, float64(count))
+		}
 	}
 }
 

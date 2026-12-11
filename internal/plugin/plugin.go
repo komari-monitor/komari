@@ -27,6 +27,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Calcium-Ion/moejs"
@@ -94,15 +95,26 @@ type Info struct {
 	LastError string `json:"last_error"`
 }
 
+type hookSnapshot struct {
+	request   []*hookEntry
+	response  []*hookEntry
+	wsConnect []*hookEntry
+	wsMessage []*hookEntry
+	wsSend    []*hookEntry
+	wsClose   []*hookEntry
+}
+
 // Manager owns the installed plugin set: load/unload lifecycle, persisted
 // state, per-plugin logs, and the host engine used by server.route.
 type Manager struct {
-	mu        sync.RWMutex
-	engine    *gin.Engine
-	instances map[string]*Instance
-	routes    map[string]map[string]bool // short -> "METHOD path" -> gin slot registered
-	hooks     []*hookEntry               // http request/response hooks in registration order
-	injects   []*injectEntry             // html head/body fragments in registration order
+	mu         sync.RWMutex
+	engine     *gin.Engine
+	instances  map[string]*Instance
+	routes     map[string]map[string]bool // short -> "METHOD path" -> gin slot registered
+	hooks      []*hookEntry               // http request/response hooks in registration order
+	injects    []*injectEntry             // html head/body fragments in registration order
+	hookSnap   atomic.Pointer[hookSnapshot]
+	injectSnap atomic.Pointer[[]*injectEntry]
 
 	stateMu sync.Mutex
 	state   *State
@@ -667,17 +679,58 @@ func ResolveFile(short, name string) (string, error) {
 	return full, nil
 }
 
-// hooksOf returns a snapshot of the hooks with the given kind.
+// hooksOf returns an immutable snapshot slice of the hooks with the given kind.
 func (m *Manager) hooksOf(kind hookKind) []*hookEntry {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	snapshot := make([]*hookEntry, 0, len(m.hooks))
+	snap := m.hookSnap.Load()
+	if snap == nil {
+		return nil
+	}
+	switch kind {
+	case hookRequest:
+		return snap.request
+	case hookResponse:
+		return snap.response
+	case hookWSConnect:
+		return snap.wsConnect
+	case hookWSMessage:
+		return snap.wsMessage
+	case hookWSSend:
+		return snap.wsSend
+	case hookWSClose:
+		return snap.wsClose
+	default:
+		return nil
+	}
+}
+
+func (m *Manager) rebuildHookSnapLocked() {
+	snap := &hookSnapshot{}
 	for _, hook := range m.hooks {
-		if hook.kind == kind {
-			snapshot = append(snapshot, hook)
+		switch hook.kind {
+		case hookRequest:
+			snap.request = append(snap.request, hook)
+		case hookResponse:
+			snap.response = append(snap.response, hook)
+		case hookWSConnect:
+			snap.wsConnect = append(snap.wsConnect, hook)
+		case hookWSMessage:
+			snap.wsMessage = append(snap.wsMessage, hook)
+		case hookWSSend:
+			snap.wsSend = append(snap.wsSend, hook)
+		case hookWSClose:
+			snap.wsClose = append(snap.wsClose, hook)
 		}
 	}
-	return snapshot
+	m.hookSnap.Store(snap)
+}
+
+func (m *Manager) rebuildInjectSnapLocked() {
+	if len(m.injects) == 0 {
+		m.injectSnap.Store(nil)
+		return
+	}
+	cloned := append([]*injectEntry(nil), m.injects...)
+	m.injectSnap.Store(&cloned)
 }
 
 // registerHook appends a hook. Called from the plugin's own event loop
@@ -696,6 +749,7 @@ func (m *Manager) registerHook(short string, kind hookKind, fn moejs.Value, matc
 	bodyLimit := inst.info.Permissions.MaxHTTPBodyBytes
 	inst.mu.RUnlock()
 	m.hooks = append(m.hooks, &hookEntry{short: short, kind: kind, fn: fn, host: host, matcher: matcher, bodyLimit: bodyLimit})
+	m.rebuildHookSnapLocked()
 }
 
 // removeHooksLocked drops all hooks of one plugin. The caller must hold the
@@ -708,14 +762,17 @@ func (m *Manager) removeHooksLocked(short string) {
 		}
 	}
 	m.hooks = kept
+	m.rebuildHookSnapLocked()
 }
 
-// injectsSnapshot returns the registered HTML injection fragments in
-// registration order.
+// injectsSnapshot returns an immutable slice of registered HTML injection
+// fragments in registration order.
 func (m *Manager) injectsSnapshot() []*injectEntry {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return append([]*injectEntry(nil), m.injects...)
+	p := m.injectSnap.Load()
+	if p == nil {
+		return nil
+	}
+	return *p
 }
 
 // registerInject appends one plugin's HTML head/body fragments. Called from
@@ -728,6 +785,7 @@ func (m *Manager) registerInject(short, head, body string) {
 		return
 	}
 	m.injects = append(m.injects, &injectEntry{short: short, head: head, body: body})
+	m.rebuildInjectSnapLocked()
 }
 
 // removeInjectsLocked drops all injection fragments of one plugin. The
@@ -740,6 +798,7 @@ func (m *Manager) removeInjectsLocked(short string) {
 		}
 	}
 	m.injects = kept
+	m.rebuildInjectSnapLocked()
 }
 
 // validShort mirrors the theme short-name rule.

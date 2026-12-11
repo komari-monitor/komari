@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -22,22 +23,130 @@ func (ConfigItem) TableName() string {
 }
 
 var (
-	db    *gorm.DB
+	db          *gorm.DB
+	writeMu     sync.Mutex
+	cacheMu     sync.RWMutex
+	cacheDB     *gorm.DB
+	cacheLoaded bool
+	cacheValues map[string]string
+
 	SetDb = func(gdb *gorm.DB) {
+		cacheMu.Lock()
 		db = gdb
+		cacheDB = gdb
+		cacheLoaded = false
+		cacheValues = nil
+		cacheMu.Unlock()
 		if err := db.AutoMigrate(&ConfigItem{}); err != nil {
 			panic("failed to migrate config item table: " + err.Error())
 		}
 	}
 )
 
+func ensureCacheLoaded() (*gorm.DB, error) {
+	cacheMu.RLock()
+	gdb := db
+	loaded := cacheLoaded && cacheDB == gdb && gdb != nil
+	cacheMu.RUnlock()
+	if loaded {
+		return gdb, nil
+	}
+
+	cacheMu.Lock()
+	defer cacheMu.Unlock()
+	gdb = db
+	if gdb == nil {
+		return nil, errors.New("config database is not initialized")
+	}
+	if cacheLoaded && cacheDB == gdb {
+		return gdb, nil
+	}
+	var items []ConfigItem
+	if err := gdb.Find(&items).Error; err != nil {
+		return nil, err
+	}
+	values := make(map[string]string, len(items))
+	for _, item := range items {
+		values[item.Key] = item.Value
+	}
+	cacheDB = gdb
+	cacheValues = values
+	cacheLoaded = true
+	return gdb, nil
+}
+
+func cacheGet(key string) (string, bool, *gorm.DB, error) {
+	gdb, err := ensureCacheLoaded()
+	if err != nil {
+		return "", false, nil, err
+	}
+	cacheMu.RLock()
+	defer cacheMu.RUnlock()
+	if !cacheLoaded || cacheDB != gdb {
+		return "", false, gdb, nil
+	}
+	v, ok := cacheValues[key]
+	return v, ok, gdb, nil
+}
+
+func cacheGetMany(keys []string) (map[string]string, *gorm.DB, error) {
+	gdb, err := ensureCacheLoaded()
+	if err != nil {
+		return nil, nil, err
+	}
+	cacheMu.RLock()
+	defer cacheMu.RUnlock()
+	out := make(map[string]string, len(keys))
+	if !cacheLoaded || cacheDB != gdb {
+		return out, gdb, nil
+	}
+	for _, k := range keys {
+		if v, ok := cacheValues[k]; ok {
+			out[k] = v
+		}
+	}
+	return out, gdb, nil
+}
+
+func cacheGetAll() (map[string]string, *gorm.DB, error) {
+	gdb, err := ensureCacheLoaded()
+	if err != nil {
+		return nil, nil, err
+	}
+	cacheMu.RLock()
+	defer cacheMu.RUnlock()
+	out := make(map[string]string, len(cacheValues))
+	if cacheLoaded && cacheDB == gdb {
+		for k, v := range cacheValues {
+			out[k] = v
+		}
+	}
+	return out, gdb, nil
+}
+
+func cachePutItems(expectedDB *gorm.DB, items ...ConfigItem) {
+	if len(items) == 0 {
+		return
+	}
+	cacheMu.Lock()
+	defer cacheMu.Unlock()
+	if !cacheLoaded || cacheDB != expectedDB || cacheValues == nil {
+		return
+	}
+	for _, it := range items {
+		cacheValues[it.Key] = it.Value
+	}
+}
+
 // GetAs 获取并转换为指定类型 (泛型)，支持数值类型自动转换
 func GetAs[T any](key string, defaul ...any) (T, error) {
 	var t T
-	var item ConfigItem
 
-	err := db.First(&item, "key = ?", key).Error
+	rawValue, found, _, err := cacheGet(key)
 	if err != nil {
+		return t, err
+	}
+	if !found {
 		if len(defaul) > 0 {
 			// 尝试直接类型断言
 			if v, ok := defaul[0].(T); ok {
@@ -52,14 +161,14 @@ func GetAs[T any](key string, defaul ...any) (T, error) {
 			err = Set(key, t)
 			return t, err
 		}
-		return t, err
+		return t, gorm.ErrRecordNotFound
 	}
 
 	// 先尝试直接反序列化
-	if err = json.Unmarshal([]byte(item.Value), &t); err != nil {
+	if err = json.Unmarshal([]byte(rawValue), &t); err != nil {
 		// 尝试通用解析后转换
 		var generic any
-		if err := json.Unmarshal([]byte(item.Value), &generic); err != nil {
+		if err := json.Unmarshal([]byte(rawValue), &generic); err != nil {
 			return t, err
 		}
 		val := reflect.ValueOf(&t).Elem()
@@ -74,25 +183,26 @@ func GetAs[T any](key string, defaul ...any) (T, error) {
 // 如果 defaultValue 为 nil，则数据库不存在时不写入
 // 如果 defaultValue 不为 nil，则数据库不存在时写入默认值
 func GetMany(keys map[string]any) (map[string]any, error) {
-	var items []ConfigItem
 	result := make(map[string]any)
+	if len(keys) == 0 {
+		return result, nil
+	}
 	keyList := make([]string, 0, len(keys))
 	for k := range keys {
 		keyList = append(keyList, k)
 	}
-	if len(keyList) == 0 {
-		return result, nil
-	}
-	if err := db.Where("key IN ?", keyList).Find(&items).Error; err != nil {
+
+	foundRaw, gdb, err := cacheGetMany(keyList)
+	if err != nil {
 		return nil, err
 	}
 
-	foundKeys := make(map[string]bool)
-	for _, item := range items {
+	foundKeys := make(map[string]bool, len(foundRaw))
+	for k, rawVal := range foundRaw {
 		var parsed any
-		if err := json.Unmarshal([]byte(item.Value), &parsed); err == nil {
-			result[item.Key] = parsed
-			foundKeys[item.Key] = true
+		if err := json.Unmarshal([]byte(rawVal), &parsed); err == nil {
+			result[k] = parsed
+			foundKeys[k] = true
 		}
 	}
 
@@ -116,13 +226,15 @@ func GetMany(keys map[string]any) (map[string]any, error) {
 		}
 	}
 
-	// 批量写入默认值到数据库
+	// 批量写入默认值到数据库并同步回缓存
 	if len(toInsert) > 0 {
-		if err := db.Clauses(clause.OnConflict{
+		if err := gdb.Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "key"}},
 			DoUpdates: clause.AssignmentColumns([]string{"value"}),
 		}).Create(&toInsert).Error; err != nil {
 			logger.Warn("config", "batch insert default config failed", "error", err)
+		} else {
+			cachePutItems(gdb, toInsert...)
 		}
 	}
 
@@ -176,15 +288,9 @@ func GetManyAs[T any]() (*T, error) {
 		return &t, nil
 	}
 
-	var items []ConfigItem
-	if err := db.Where("key IN ?", keys).Find(&items).Error; err != nil {
+	foundItems, gdb, err := cacheGetMany(keys)
+	if err != nil {
 		return nil, err
-	}
-
-	// 建立数据库中存在的 key 映射
-	foundItems := make(map[string]string) // key -> value
-	for _, item := range items {
-		foundItems[item.Key] = item.Value
 	}
 
 	// 需要写入数据库的新配置项
@@ -221,13 +327,15 @@ func GetManyAs[T any]() (*T, error) {
 		// 没有 default tag 且数据库中不存在，保持零值，不写入数据库
 	}
 
-	// 批量写入默认值到数据库
+	// 批量写入默认值到数据库并同步回缓存
 	if len(toInsert) > 0 {
-		if err := db.Clauses(clause.OnConflict{
+		if err := gdb.Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "key"}},
 			DoUpdates: clause.AssignmentColumns([]string{"value"}),
 		}).Create(&toInsert).Error; err != nil {
 			logger.Warn("config", "batch insert default config failed", "error", err)
+		} else {
+			cachePutItems(gdb, toInsert...)
 		}
 	}
 
@@ -355,16 +463,15 @@ func convertAndSet(val any, fieldVal reflect.Value) error {
 }
 
 func GetAll() (map[string]any, error) {
-	var items []ConfigItem
-	result := make(map[string]any)
-	if err := db.Find(&items).Error; err != nil {
+	rawMap, _, err := cacheGetAll()
+	if err != nil {
 		return nil, err
 	}
-
-	for _, item := range items {
+	result := make(map[string]any, len(rawMap))
+	for k, rawVal := range rawMap {
 		var parsed any
-		if err := json.Unmarshal([]byte(item.Value), &parsed); err == nil {
-			result[item.Key] = parsed
+		if err := json.Unmarshal([]byte(rawVal), &parsed); err == nil {
+			result[k] = parsed
 		}
 	}
 	return result, nil
@@ -372,20 +479,23 @@ func GetAll() (map[string]any, error) {
 
 // Set 设置单个配置
 func Set(key string, value any) error {
-	oldVal := map[string]any{}
-	{
-		var oldItem ConfigItem
-		if err := db.First(&oldItem, "key = ?", key).Error; err == nil {
-			var parsed any
-			if err := json.Unmarshal([]byte(oldItem.Value), &parsed); err == nil {
-				oldVal[key] = parsed
-			}
-		}
-	}
-
 	bytes, err := json.Marshal(value)
 	if err != nil {
 		return err
+	}
+
+	writeMu.Lock()
+	oldVal := map[string]any{}
+	rawOld, found, gdb, err := cacheGet(key)
+	if err != nil {
+		writeMu.Unlock()
+		return err
+	}
+	if found {
+		var parsed any
+		if err := json.Unmarshal([]byte(rawOld), &parsed); err == nil {
+			oldVal[key] = parsed
+		}
 	}
 
 	item := ConfigItem{
@@ -393,13 +503,17 @@ func Set(key string, value any) error {
 		Value: string(bytes),
 	}
 
-	err = db.Clauses(clause.OnConflict{
+	err = gdb.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "key"}},
 		DoUpdates: clause.AssignmentColumns([]string{"value"}),
 	}).Create(&item).Error
 	if err != nil {
+		writeMu.Unlock()
 		return err
 	}
+
+	cachePutItems(gdb, item)
+	writeMu.Unlock()
 
 	newVal := map[string]any{key: value}
 	publishEvent(oldVal, newVal)
@@ -432,26 +546,31 @@ func SetMany(cst map[string]any) error {
 		}
 	}
 
-	oldVal := map[string]any{}
-	if len(keys) > 0 {
-		var oldItems []ConfigItem
-		if err := db.Where("key IN ?", keys).Find(&oldItems).Error; err == nil {
-			for _, oi := range oldItems {
-				var parsed any
-				if err := json.Unmarshal([]byte(oi.Value), &parsed); err == nil {
-					oldVal[oi.Key] = parsed
-				}
-			}
+	writeMu.Lock()
+	oldRaw, gdb, err := cacheGetMany(keys)
+	if err != nil {
+		writeMu.Unlock()
+		return err
+	}
+	oldVal := make(map[string]any, len(oldRaw))
+	for k, rawVal := range oldRaw {
+		var parsed any
+		if err := json.Unmarshal([]byte(rawVal), &parsed); err == nil {
+			oldVal[k] = parsed
 		}
 	}
 
-	err := db.Clauses(clause.OnConflict{
+	err = gdb.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "key"}},
 		DoUpdates: clause.AssignmentColumns([]string{"value"}),
 	}).Create(&items).Error
 	if err != nil {
+		writeMu.Unlock()
 		return err
 	}
+
+	cachePutItems(gdb, items...)
+	writeMu.Unlock()
 
 	publishEvent(oldVal, newVal)
 	return nil

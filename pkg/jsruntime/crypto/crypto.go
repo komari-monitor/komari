@@ -22,6 +22,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/sha3"
 	"crypto/sha512"
 	"crypto/subtle"
 	"crypto/x509"
@@ -46,7 +47,6 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/ripemd160"
 	"golang.org/x/crypto/scrypt"
-	"golang.org/x/crypto/sha3"
 	"golang.org/x/text/encoding/unicode"
 )
 
@@ -412,10 +412,10 @@ var hashFactories = map[string]hashFactory{
 	"sha512":     sha512.New,
 	"sha512-224": sha512.New512_224,
 	"sha512-256": sha512.New512_256,
-	"sha3-224":   sha3.New224,
-	"sha3-256":   sha3.New256,
-	"sha3-384":   sha3.New384,
-	"sha3-512":   sha3.New512,
+	"sha3-224":   func() hash.Hash { return sha3.New224() },
+	"sha3-256":   func() hash.Hash { return sha3.New256() },
+	"sha3-384":   func() hash.Hash { return sha3.New384() },
+	"sha3-512":   func() hash.Hash { return sha3.New512() },
 	"ripemd160":  ripemd160.New,
 	"ripemd":     ripemd160.New,
 	"rmd160":     ripemd160.New,

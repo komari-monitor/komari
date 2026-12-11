@@ -30,6 +30,7 @@ func Compact(ctx context.Context, now time.Time) (int, error) {
 	if err != nil {
 		return total, fmt.Errorf("seal closed metric rollups: %w", err)
 	}
+	_ = activeStore.ShrinkMemory(ctx)
 	return total + coarse, nil
 }
 
@@ -56,5 +57,6 @@ func CleanupExpired(ctx context.Context, now time.Time) (int64, error) {
 	if err != nil {
 		return deleted, fmt.Errorf("clean up expired metric data: %w", err)
 	}
+	_ = activeStore.ShrinkMemory(ctx)
 	return deleted, nil
 }

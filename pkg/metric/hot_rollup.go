@@ -81,8 +81,8 @@ func (s *Store) rebuildHotRollupsLocked(keys map[hotRollupKey]struct{}, compress
 		bucket.labelsHash = key.labelsHash
 		if series != nil {
 			bucket.tagsJSON = series.tagsJSON
-			if labelID, ok := series.labelIDs[key.labelsHash]; ok {
-				bucket.labelsJSON = series.labelsJSON[labelID]
+			if labelsJSON, ok := series.lookupLabelJSON(key.labelsHash); ok {
+				bucket.labelsJSON = labelsJSON
 			}
 			bucketEnd := key.bucket + minuteMillis
 			decoder := newRawSampleDecoder(series.compressed)
@@ -93,19 +93,19 @@ func (s *Store) rebuildHotRollupsLocked(keys map[hotRollupKey]struct{}, compress
 				if sample.timestamp >= bucketEnd {
 					break
 				}
-				if series.labelHashes[sample.labelID] != key.labelsHash {
+				if series.labelHashAt(sample.labelID) != key.labelsHash {
 					continue
 				}
-				bucket.labelsJSON = series.labelsJSON[sample.labelID]
+				bucket.labelsJSON = series.labelJSONAt(sample.labelID)
 				bucket.addPoint(sample.value, sample.timestamp)
 			}
 			directStart := sort.Search(len(series.samples), func(i int) bool { return series.samples[i].timestamp >= key.bucket })
 			directEnd := sort.Search(len(series.samples), func(i int) bool { return series.samples[i].timestamp >= bucketEnd })
 			for _, sample := range series.samples[directStart:directEnd] {
-				if series.labelHashes[sample.labelID] != key.labelsHash {
+				if series.labelHashAt(sample.labelID) != key.labelsHash {
 					continue
 				}
-				bucket.labelsJSON = series.labelsJSON[sample.labelID]
+				bucket.labelsJSON = series.labelJSONAt(sample.labelID)
 				bucket.addPoint(sample.value, sample.timestamp)
 			}
 		}
@@ -141,9 +141,10 @@ func (s *Store) flushAllHotRollups(ctx context.Context) error {
 	all := make([]hotRollup, 0, len(s.hot))
 	for key, bucket := range s.hot {
 		_, replace := s.hotReplace[key]
-		all = append(all, hotRollup{key: key, bucket: bucket, replace: replace})
 		delete(s.hot, key)
 		delete(s.hotReplace, key)
+		bucket.compactDigest()
+		all = append(all, hotRollup{key: key, bucket: bucket, replace: replace})
 	}
 	s.hotMu.Unlock()
 	if len(all) == 0 {
@@ -170,9 +171,10 @@ func (s *Store) takeClosedHotRollups(currentBucket int64) []hotRollup {
 			continue
 		}
 		_, replace := s.hotReplace[key]
-		closed = append(closed, hotRollup{key: key, bucket: bucket, replace: replace})
 		delete(s.hot, key)
 		delete(s.hotReplace, key)
+		bucket.compactDigest()
+		closed = append(closed, hotRollup{key: key, bucket: bucket, replace: replace})
 	}
 	s.hotOldest = oldest
 	return closed

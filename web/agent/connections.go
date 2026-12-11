@@ -14,7 +14,7 @@ var (
 	connectedClients = make(map[string]*connection.SafeConn)
 	v2Clients        = make(map[string]struct{})
 	latestReport     = make(map[string]*v2.Report)
-	recentReports    = make(map[string][]v2.Report)
+	recentReports    = make(map[string]*recentReportRing)
 	// presenceOnly stores online state for non-WebSocket agents.
 	// value keeps connectionID and a soft expiration to avoid flicker
 	presenceOnly = make(map[string]struct {
@@ -25,6 +25,82 @@ var (
 )
 
 const recentReportRetention = time.Minute
+
+type recentReportRing struct {
+	items []v2.Report
+	head  int
+	count int
+}
+
+func (r *recentReportRing) at(i int) v2.Report {
+	return r.items[(r.head+i)%len(r.items)]
+}
+
+func (r *recentReportRing) set(i int, report v2.Report) {
+	r.items[(r.head+i)%len(r.items)] = report
+}
+
+func (r *recentReportRing) prune(cutoff time.Time) {
+	for r.count > 0 && r.items[r.head].UpdatedAt.Before(cutoff) {
+		r.items[r.head] = v2.Report{}
+		r.head++
+		if r.head == len(r.items) {
+			r.head = 0
+		}
+		r.count--
+	}
+}
+
+func (r *recentReportRing) grow() {
+	newCap := len(r.items) * 2
+	if newCap == 0 {
+		newCap = 16
+	}
+	next := make([]v2.Report, newCap)
+	if r.count > 0 {
+		if r.head+r.count <= len(r.items) {
+			copy(next, r.items[r.head:r.head+r.count])
+		} else {
+			n := copy(next, r.items[r.head:])
+			copy(next[n:], r.items[:r.count-n])
+		}
+	}
+	r.items = next
+	r.head = 0
+}
+
+func (r *recentReportRing) push(report v2.Report) {
+	if r.count == len(r.items) {
+		r.grow()
+	}
+	if r.count == 0 || !report.UpdatedAt.Before(r.at(r.count-1).UpdatedAt) {
+		r.set(r.count, report)
+		r.count++
+		return
+	}
+	insertAt := sort.Search(r.count, func(i int) bool {
+		return r.at(i).UpdatedAt.After(report.UpdatedAt)
+	})
+	for i := r.count; i > insertAt; i-- {
+		r.set(i, r.at(i-1))
+	}
+	r.set(insertAt, report)
+	r.count++
+}
+
+func (r *recentReportRing) snapshot() []v2.Report {
+	out := make([]v2.Report, r.count)
+	if r.count == 0 {
+		return out
+	}
+	if r.head+r.count <= len(r.items) {
+		copy(out, r.items[r.head:r.head+r.count])
+	} else {
+		n := copy(out, r.items[r.head:])
+		copy(out[n:], r.items[:r.count-n])
+	}
+	return out
+}
 
 func GetConnectedClients() map[string]*connection.SafeConn {
 	mu.RLock()
@@ -103,7 +179,14 @@ func SetPresence(uuid string, connectionID int64, present bool) {
 func GetAllOnlineUUIDs() []string {
 	mu.RLock()
 	defer mu.RUnlock()
-	set := make(map[string]struct{})
+	if len(presenceOnly) == 0 {
+		res := make([]string, 0, len(connectedClients))
+		for k := range connectedClients {
+			res = append(res, k)
+		}
+		return res
+	}
+	set := make(map[string]struct{}, len(connectedClients)+len(presenceOnly))
 	for k := range connectedClients {
 		set[k] = struct{}{}
 	}
@@ -122,12 +205,25 @@ func GetAllOnlineUUIDs() []string {
 func GetLatestReport() map[string]*v2.Report {
 	mu.RLock()
 	defer mu.RUnlock()
-	reportCopy := make(map[string]*v2.Report)
+	reportCopy := make(map[string]*v2.Report, len(latestReport))
 	for k, v := range latestReport {
 		item := *v
 		reportCopy[k] = &item
 	}
 	return reportCopy
+}
+
+// CopyLatestReportsInto copies latest reports matching include directly into dst
+// without allocating intermediate pointer wrappers per client.
+func CopyLatestReportsInto(dst map[string]v2.Report, include func(uuid string) bool) {
+	mu.RLock()
+	defer mu.RUnlock()
+	for k, v := range latestReport {
+		if include != nil && !include(k) {
+			continue
+		}
+		dst[k] = *v
+	}
 }
 
 // RecordReport updates the latest runtime state and keeps only the short raw
@@ -148,40 +244,36 @@ func RecordReport(report v2.Report) {
 		latestReport[report.UUID] = &item
 	}
 	cutoff := time.Now().UTC().Add(-recentReportRetention)
-	reports := reportsAfter(recentReports[report.UUID], cutoff)
+	ring := recentReports[report.UUID]
+	if ring != nil {
+		ring.prune(cutoff)
+	}
 	if report.UpdatedAt.Before(cutoff) {
-		recentReports[report.UUID] = reports
+		if ring != nil && ring.count == 0 {
+			delete(recentReports, report.UUID)
+		}
 		return
 	}
-	insertAt := sort.Search(len(reports), func(i int) bool {
-		return reports[i].UpdatedAt.After(report.UpdatedAt)
-	})
-	reports = append(reports, v2.Report{})
-	copy(reports[insertAt+1:], reports[insertAt:])
-	reports[insertAt] = report
-	recentReports[report.UUID] = reports
+	if ring == nil {
+		ring = &recentReportRing{}
+		recentReports[report.UUID] = ring
+	}
+	ring.push(report)
 }
 
 func GetRecentReports(uuid string) []v2.Report {
 	mu.Lock()
 	defer mu.Unlock()
-	reports := reportsAfter(recentReports[uuid], time.Now().UTC().Add(-recentReportRetention))
-	if len(reports) == 0 {
+	ring := recentReports[uuid]
+	if ring == nil {
+		return []v2.Report{}
+	}
+	ring.prune(time.Now().UTC().Add(-recentReportRetention))
+	if ring.count == 0 {
 		delete(recentReports, uuid)
 		return []v2.Report{}
 	}
-	recentReports[uuid] = reports
-	return append([]v2.Report(nil), reports...)
-}
-
-func reportsAfter(reports []v2.Report, cutoff time.Time) []v2.Report {
-	first := 0
-	for first < len(reports) && reports[first].UpdatedAt.Before(cutoff) {
-		first++
-	}
-	out := make([]v2.Report, len(reports)-first)
-	copy(out, reports[first:])
-	return out
+	return ring.snapshot()
 }
 
 func DeleteLatestReport(uuid string) {

@@ -220,6 +220,14 @@ func (t *TDigest) process() {
 	t.processed = true
 }
 
+func (t *TDigest) compact() {
+	if t == nil {
+		return
+	}
+	t.process()
+	t.centroids = slices.Clip(t.centroids)
+}
+
 // Quantile estimates the value at q in [0,1] using linear interpolation between
 // centroid centers, with the extreme tails anchored to the observed min/max.
 //

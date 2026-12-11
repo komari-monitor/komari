@@ -41,7 +41,7 @@ func decodeMap(v any) (map[string]string, error) {
 //
 // decodeMapString 将 JSON 字符串解码为字符串 map。
 func decodeMapString(s string) (map[string]string, error) {
-	if s == "" {
+	if s == "" || s == emptyTagsJSON {
 		return map[string]string{}, nil
 	}
 	var out map[string]string

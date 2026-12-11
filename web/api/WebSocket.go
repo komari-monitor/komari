@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -25,12 +26,15 @@ func EnableWebSocketCompression(upgrader *websocket.Upgrader) {
 	upgrader.EnableCompression = true
 }
 
+var wsWriteBufferPool = &sync.Pool{}
+
 func UpgradeWebSocket(c *gin.Context, options ...WebSocketUpgradeOption) (*websocket.Conn, error) {
 	if !IsWebSocketUpgrade(c) {
 		return nil, fmt.Errorf("require websocket upgrade")
 	}
 	upgrader := websocket.Upgrader{
-		CheckOrigin: CheckWebSocketOrigin,
+		CheckOrigin:     CheckWebSocketOrigin,
+		WriteBufferPool: wsWriteBufferPool,
 	}
 	for _, option := range options {
 		option(&upgrader)

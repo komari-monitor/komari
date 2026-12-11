@@ -2,32 +2,62 @@ package public
 
 import (
 	"archive/tar"
-	"bytes"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"unsafe"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/komari-monitor/komari/utils"
 )
 
+const distStampFile = ".dist-stamp"
+
 var defaultDistCacheDir = "./cache/dist"
+
+func embeddedDistStamp(archive string) string {
+	if utils.VersionHash != "" && utils.VersionHash != "unknown" {
+		return fmt.Sprintf("v:%s:%s:%d", utils.CurrentVersion, utils.VersionHash, len(archive))
+	}
+	// Read-only view into the immutable embedded archive; sha256.Sum256 does not mutate its input.
+	sum := sha256.Sum256(unsafe.Slice(unsafe.StringData(archive), len(archive)))
+	return fmt.Sprintf("sha256:%x", sum)
+}
+
+func isDistCacheFresh(targetDir, stamp string) bool {
+	existing, err := os.ReadFile(filepath.Join(targetDir, distStampFile))
+	if err != nil || string(existing) != stamp {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(targetDir, IndexFile))
+	return err == nil && !info.IsDir()
+}
 
 func PrepareDefaultDist() error {
 	targetDir, err := filepath.Abs(defaultDistCacheDir)
 	if err != nil {
 		return fmt.Errorf("resolve embedded dist cache: %w", err)
 	}
+	stamp := embeddedDistStamp(embeddedDistArchive)
+	if isDistCacheFresh(targetDir, stamp) {
+		defaultDistCacheDir = targetDir
+		return nil
+	}
 	if err := extractDistArchive(embeddedDistArchive, targetDir); err != nil {
 		return err
+	}
+	if err := os.WriteFile(filepath.Join(targetDir, distStampFile), []byte(stamp), 0o644); err != nil {
+		return fmt.Errorf("write embedded dist stamp: %w", err)
 	}
 	defaultDistCacheDir = targetDir
 	return nil
 }
 
-func extractDistArchive(archive []byte, targetDir string) error {
+func extractDistArchive(archive string, targetDir string) error {
 	if err := os.RemoveAll(targetDir); err != nil {
 		return fmt.Errorf("clear embedded dist cache: %w", err)
 	}
@@ -35,7 +65,11 @@ func extractDistArchive(archive []byte, targetDir string) error {
 		return fmt.Errorf("create embedded dist cache: %w", err)
 	}
 
-	decoder, err := zstd.NewReader(bytes.NewReader(archive))
+	decoder, err := zstd.NewReader(
+		strings.NewReader(archive),
+		zstd.WithDecoderConcurrency(1),
+		zstd.WithDecoderLowmem(true),
+	)
 	if err != nil {
 		return fmt.Errorf("open zstd archive: %w", err)
 	}

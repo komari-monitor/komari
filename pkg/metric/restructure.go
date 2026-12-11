@@ -1204,13 +1204,17 @@ func (s *Store) copyLegacyRollups(ctx context.Context, shadow *Store, remaining 
 				_ = rows.Close()
 				return copied, err
 			}
-			d, err := digestFromRollup(count, min, max, digest, shadow.cfg.RollupPolicy.compression())
+			d, err := digestFromRollupLazy(count, min, max, digest)
 			if err != nil {
 				_ = rows.Close()
 				return copied, err
 			}
-			compressedDigest := NewTDigest(shadow.cfg.RollupPolicy.compression())
-			compressedDigest.Merge(d)
+			var compressedDigest *TDigest
+			if d != nil {
+				compressedDigest = NewTDigest(shadow.cfg.RollupPolicy.compression())
+				compressedDigest.Merge(d)
+				compressedDigest.compact()
+			}
 			key := rollupKey{entityID: entityID, tagsHash: tagsHash, labelsHash: emptyLabelsHash, bucket: bucket / int64(time.Millisecond)}
 			bucketData := &rollupBucket{count: count, sum: sum, sumSq: sumSq, min: min, max: max, firstVal: firstVal, firstTS: firstTS / int64(time.Millisecond), lastVal: lastVal, lastTS: lastTS / int64(time.Millisecond), digest: compressedDigest, tagsHash: tagsHash, tagsJSON: tagsJSON, labelsHash: emptyLabelsHash, labelsJSON: "{}"}
 			groupKey := name + "\x00" + fmt.Sprint(resolution)
