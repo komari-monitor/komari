@@ -11,7 +11,6 @@ import (
 
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/internal/metricstore"
-	"github.com/komari-monitor/komari/pkg/metric"
 	"github.com/komari-monitor/komari/pkg/rpc"
 )
 
@@ -213,31 +212,31 @@ func TestPublicPingStatsFromAggregateGroupsUsesTaskNamesAndLossMetric(t *testing
 		"1": {Id: 1, Name: "Tokyo ICMP", Type: "icmp", Interval: 60},
 	}
 	groups := publicPingMetricAggregateGroups{
-		Avg: map[string][]metric.AggregatePoint{
+		Avg: map[string][]metricstore.AggregatePoint{
 			"1": {
 				{Bucket: base, Count: 2, Value: 20},
 				{Bucket: base.Add(time.Minute), Count: 2, Value: 40},
 			},
 		},
-		Min: map[string][]metric.AggregatePoint{
+		Min: map[string][]metricstore.AggregatePoint{
 			"1": {{Bucket: base, Count: 4, Value: 12}},
 		},
-		Max: map[string][]metric.AggregatePoint{
+		Max: map[string][]metricstore.AggregatePoint{
 			"1": {{Bucket: base, Count: 4, Value: 92}},
 		},
-		Last: map[string][]metric.AggregatePoint{
+		Last: map[string][]metricstore.AggregatePoint{
 			"1": {{Bucket: base.Add(time.Minute), Count: 1, Value: 44}},
 		},
-		P50: map[string][]metric.AggregatePoint{
+		P50: map[string][]metricstore.AggregatePoint{
 			"1": {{Bucket: base, Count: 4, Value: 30}},
 		},
-		P99: map[string][]metric.AggregatePoint{
+		P99: map[string][]metricstore.AggregatePoint{
 			"1": {{Bucket: base, Count: 4, Value: 80}},
 		},
-		StdDev: map[string][]metric.AggregatePoint{
+		StdDev: map[string][]metricstore.AggregatePoint{
 			"1": {{Bucket: base, Count: 4, Value: 8}},
 		},
-		Loss: map[string][]metric.AggregatePoint{
+		Loss: map[string][]metricstore.AggregatePoint{
 			"1": {{Bucket: base, Count: 4, Value: 0.25}},
 		},
 		LossAvailable: true,
@@ -305,31 +304,28 @@ func TestMetricDownsampleIntervalCeilsToStandardInterval(t *testing.T) {
 
 func TestLoadPublicMetricPointsReturnsAllRecentRawSamples(t *testing.T) {
 	ctx := context.Background()
-	store, err := metric.Open(ctx, metric.SQLite(":memory:",
-		metric.WithMaxOpenConns(1),
-		metric.WithRollupPolicy(metric.RollupPolicy{
-			RawRetention: metricstore.DefaultRollupRawRetention,
-			Tiers: []metric.RollupTier{
-				{Interval: time.Minute, Retention: 10 * time.Hour},
-			},
-			Compression: 30,
-		}),
-	))
+	cfg := metricstore.DefaultStoreConfig(metricstore.DriverSQLite, ":memory:")
+	cfg.RollupPolicy = metricstore.RollupPolicy{
+		RawRetention: metricstore.DefaultRollupRawRetention,
+		Tiers:        []metricstore.RollupTier{{Interval: time.Minute, Retention: 10 * time.Hour}},
+		Compression:  30,
+	}
+	store, err := metricstore.Open(ctx, cfg)
 	if err != nil {
 		t.Fatalf("open metric store: %v", err)
 	}
 	defer store.Close()
 
 	const metricName = "query.raw"
-	if err := store.CreateMetric(ctx, metric.Definition{
+	if err := store.CreateMetric(ctx, metricstore.Definition{
 		Name:          metricName,
-		Type:          metric.TypeGauge,
+		Type:          metricstore.TypeGauge,
 		RetentionDays: 1,
 	}); err != nil {
 		t.Fatalf("create metric: %v", err)
 	}
 	now := time.Now().UTC().Truncate(time.Millisecond)
-	input := []metric.Point{
+	input := []metricstore.Point{
 		{MetricName: metricName, EntityID: "node-a", Timestamp: now.Add(-9 * time.Minute), Value: 1, Tags: map[string]string{"core": "0"}, Labels: map[string]string{"source": "oldest"}},
 		{MetricName: metricName, EntityID: "node-a", Timestamp: now.Add(-5 * time.Minute), Value: 2, Tags: map[string]string{"core": "0"}},
 		{MetricName: metricName, EntityID: "node-a", Timestamp: now.Add(-90 * time.Second), Value: 3, Tags: map[string]string{"core": "0"}},
@@ -340,50 +336,51 @@ func TestLoadPublicMetricPointsReturnsAllRecentRawSamples(t *testing.T) {
 	}
 
 	queryEnd := now.Add(-3 * time.Second)
-	got, err := loadPublicMetricPoints(ctx, store, metric.Query{
-		MetricName: metricName,
-		EntityID:   "node-a",
-		Start:      queryEnd.Add(-10 * time.Minute),
-		End:        queryEnd,
-		Order:      metric.OrderAsc,
-	}, metric.AggAvg, 1, false, now)
+	got, err := metricstore.QueryMetrics(ctx, metricstore.MetricsQuery{
+		Store: store, Mode: metricstore.QuerySeries, Source: metricstore.SourceAuto,
+		Entities: metricstore.EntityScope{IDs: []string{"node-a"}},
+		Specs:    []metricstore.MetricSpec{{Name: metricName, Aggregations: []metricstore.Aggregation{metricstore.AggAvg}, MaxPoints: 1}},
+		Start:    queryEnd.Add(-10 * time.Minute), End: queryEnd, Order: metricstore.OrderAsc,
+		Grouping: metricstore.GroupSeries, Rounding: metricstore.RoundCeil, Now: now,
+	})
 	if err != nil {
 		t.Fatalf("load public metric points: %v", err)
 	}
-	if got.downsampled || got.interval != 0 {
+	if !got.IsRaw || got.Intervals[metricName] != 0 {
 		t.Fatalf("recent raw query was marked downsampled: %#v", got)
 	}
-	if len(got.points) != len(input) {
-		t.Fatalf("recent query returned %d points, want all %d: %#v", len(got.points), len(input), got.points)
+	pts := got.Raw[metricName]
+	if len(pts) != len(input) {
+		t.Fatalf("recent query returned %d points, want all %d: %#v", len(pts), len(input), pts)
 	}
-	for i, point := range got.points {
-		if !point.Time.Equal(input[i].Timestamp) || point.Value == nil || *point.Value != input[i].Value || point.Count != 1 {
+	for i, point := range pts {
+		if !point.Timestamp.Equal(input[i].Timestamp) || point.Value != input[i].Value {
 			t.Fatalf("point %d = %#v, want %#v", i, point, input[i])
 		}
 	}
-	if got.points[0].Labels["source"] != "oldest" {
-		t.Fatalf("compressed raw point lost labels: %#v", got.points[0])
+	if pts[0].Labels["source"] != "oldest" {
+		t.Fatalf("raw point lost labels: %#v", pts[0])
 	}
 }
 
 func TestPublicMetricUsesRawWindowOnlyForCurrentlyRetainedRange(t *testing.T) {
 	now := time.Date(2026, 7, 27, 12, 0, 0, 0, time.UTC)
-	if !publicMetricUsesRawWindow(now.Add(-10*time.Minute), now, now) {
+	if !metricstore.UsesRawWindow(now.Add(-10*time.Minute), now, now) {
 		t.Fatal("exact ten-minute current range should use raw samples")
 	}
 	delayedEnd := now.Add(-3 * time.Second)
-	if !publicMetricUsesRawWindow(delayedEnd.Add(-10*time.Minute), delayedEnd, now) {
+	if !metricstore.UsesRawWindow(delayedEnd.Add(-10*time.Minute), delayedEnd, now) {
 		t.Fatal("client-side ten-minute range should tolerate transit delay while it overlaps raw retention")
 	}
 	cutoff := now.Add(-10 * time.Minute)
-	if publicMetricUsesRawWindow(cutoff.Add(-10*time.Minute), cutoff, now) {
+	if metricstore.UsesRawWindow(cutoff.Add(-10*time.Minute), cutoff, now) {
 		t.Fatal("range ending exactly at the raw cutoff should use rollups")
 	}
 	historicalEnd := cutoff.Add(-time.Millisecond)
-	if publicMetricUsesRawWindow(historicalEnd.Add(-10*time.Minute), historicalEnd, now) {
+	if metricstore.UsesRawWindow(historicalEnd.Add(-10*time.Minute), historicalEnd, now) {
 		t.Fatal("fully historical range should use rollups")
 	}
-	if publicMetricUsesRawWindow(now.Add(-10*time.Minute-time.Millisecond), now, now) {
+	if metricstore.UsesRawWindow(now.Add(-10*time.Minute-time.Millisecond), now, now) {
 		t.Fatal("range longer than ten minutes should use rollups")
 	}
 }
@@ -391,18 +388,15 @@ func TestPublicMetricUsesRawWindowOnlyForCurrentlyRetainedRange(t *testing.T) {
 func TestLoadPublicMetricPointsReturnsOnlyRawAfterRestart(t *testing.T) {
 	ctx := context.Background()
 	dsn := filepath.Join(t.TempDir(), "metrics.db")
-	policy := metric.RollupPolicy{
+	policy := metricstore.RollupPolicy{
 		RawRetention: metricstore.DefaultRollupRawRetention,
-		Tiers: []metric.RollupTier{
-			{Interval: time.Minute, Retention: 10 * time.Hour},
-		},
-		Compression: 30,
+		Tiers:        []metricstore.RollupTier{{Interval: time.Minute, Retention: 10 * time.Hour}},
+		Compression:  30,
 	}
-	open := func() *metric.Store {
-		store, err := metric.Open(ctx, metric.SQLite(dsn,
-			metric.WithMaxOpenConns(1),
-			metric.WithRollupPolicy(policy),
-		))
+	open := func() *metricstore.Store {
+		cfg := metricstore.DefaultStoreConfig(metricstore.DriverSQLite, dsn)
+		cfg.RollupPolicy = policy
+		store, err := metricstore.Open(ctx, cfg)
 		if err != nil {
 			t.Fatalf("open metric store: %v", err)
 		}
@@ -412,10 +406,10 @@ func TestLoadPublicMetricPointsReturnsOnlyRawAfterRestart(t *testing.T) {
 	const metricName = "query.restart"
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	store := open()
-	if err := store.CreateMetric(ctx, metric.Definition{Name: metricName, Type: metric.TypeGauge, RetentionDays: 1}); err != nil {
+	if err := store.CreateMetric(ctx, metricstore.Definition{Name: metricName, Type: metricstore.TypeGauge, RetentionDays: 1}); err != nil {
 		t.Fatalf("create metric: %v", err)
 	}
-	beforeRestart := []metric.Point{
+	beforeRestart := []metricstore.Point{
 		{MetricName: metricName, EntityID: "node-a", Timestamp: now.Add(-8 * time.Minute), Value: 1, Tags: map[string]string{"core": "0"}},
 		{MetricName: metricName, EntityID: "node-a", Timestamp: now.Add(-90 * time.Second), Value: 2, Tags: map[string]string{"core": "0"}},
 	}
@@ -428,38 +422,29 @@ func TestLoadPublicMetricPointsReturnsOnlyRawAfterRestart(t *testing.T) {
 
 	store = open()
 	defer store.Close()
-	afterRestart := metric.Point{
-		MetricName: metricName,
-		EntityID:   "node-a",
-		Timestamp:  now.Add(-5 * time.Second),
-		Value:      3,
-		Tags:       map[string]string{"core": "0"},
-		Labels:     map[string]string{"source": "raw"},
+	afterRestart := metricstore.Point{
+		MetricName: metricName, EntityID: "node-a", Timestamp: now.Add(-5 * time.Second), Value: 3,
+		Tags: map[string]string{"core": "0"}, Labels: map[string]string{"source": "raw"},
 	}
 	if err := store.Write(ctx, afterRestart); err != nil {
 		t.Fatalf("write post-restart point: %v", err)
 	}
 
-	got, err := loadPublicMetricPoints(ctx, store, metric.Query{
-		MetricName: metricName,
-		EntityID:   "node-a",
-		Start:      now.Add(-10 * time.Minute),
-		End:        now,
-		Order:      metric.OrderAsc,
-	}, metric.AggAvg, 500, false, now)
+	got, err := metricstore.QueryMetrics(ctx, metricstore.MetricsQuery{
+		Store: store, Mode: metricstore.QuerySeries, Source: metricstore.SourceAuto,
+		Entities: metricstore.EntityScope{IDs: []string{"node-a"}},
+		Specs:    []metricstore.MetricSpec{{Name: metricName, Aggregations: []metricstore.Aggregation{metricstore.AggAvg}, MaxPoints: 500}},
+		Start:    now.Add(-10 * time.Minute), End: now, Order: metricstore.OrderAsc,
+		Grouping: metricstore.GroupSeries, Rounding: metricstore.RoundCeil, Now: now,
+	})
 	if err != nil {
 		t.Fatalf("load mixed restart window: %v", err)
 	}
-	if got.downsampled || got.interval != 0 {
+	if !got.IsRaw || got.Intervals[metricName] != 0 {
 		t.Fatalf("raw query metadata = %#v", got)
 	}
-	if len(got.points) != 1 {
-		t.Fatalf("restart window returned %d points, want one raw point: %#v", len(got.points), got.points)
-	}
-	if got.points[0].Value == nil || *got.points[0].Value != 3 {
-		t.Fatalf("raw point = %#v, want value 3", got.points[0])
-	}
-	if got.points[0].Count != 1 || got.points[0].Labels["source"] != "raw" {
-		t.Fatalf("post-restart exact point changed: %#v", got.points[0])
+	pts := got.Raw[metricName]
+	if len(pts) != 1 || pts[0].Value != 3 || pts[0].Labels["source"] != "raw" {
+		t.Fatalf("post-restart raw points = %#v", pts)
 	}
 }

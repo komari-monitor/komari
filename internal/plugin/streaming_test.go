@@ -18,6 +18,29 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func TestResponseBufferCopyFromReader(t *testing.T) {
+	const body = "<html>hello</html>"
+	for _, limit := range []int{len(body), len(body) - 1} {
+		rec := httptest.NewRecorder()
+		buf := newResponseBuffer(rec, limit, true)
+		buf.Header().Set("Content-Type", "text/html")
+		buf.WriteHeader(http.StatusCreated)
+		// A plain Reader has no WriteTo fast path, so Copy uses ReadFrom.
+		n, err := io.Copy(buf, struct{ io.Reader }{strings.NewReader(body)})
+		if err != nil || n != int64(len(body)) {
+			t.Fatalf("copy: n=%d err=%v", n, err)
+		}
+		buf.flush(func(_ http.Header, b []byte) []byte { return append(b, '!') })
+		want := body
+		if limit == len(body) {
+			want += "!"
+		}
+		if rec.Code != http.StatusCreated || rec.Body.String() != want {
+			t.Fatalf("limit=%d: status=%d body=%q, want 201 %q", limit, rec.Code, rec.Body.String(), want)
+		}
+	}
+}
+
 func encodeTestJPEG(t *testing.T) []byte {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, 32, 32))

@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/komari-monitor/komari/internal/config"
-	"github.com/komari-monitor/komari/pkg/metric"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
@@ -128,7 +127,7 @@ func TestRecoverStorePersistsLegacyStoreForStructureGuide(t *testing.T) {
 
 func TestReloadRejectsLegacyStoreForStructureUpgrade(t *testing.T) {
 	prepareRecoveryTest(t)
-	active, err := metric.Open(context.Background(), metric.SQLite(":memory:"))
+	active, err := Open(context.Background(), DefaultStoreConfig(DriverSQLite, ":memory:"))
 	if err != nil {
 		t.Fatalf("open active metric store: %v", err)
 	}

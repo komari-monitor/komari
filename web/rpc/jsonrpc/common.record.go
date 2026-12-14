@@ -7,7 +7,6 @@ import (
 
 	"github.com/komari-monitor/komari/database/clients"
 	"github.com/komari-monitor/komari/database/models"
-	recordsdb "github.com/komari-monitor/komari/database/records"
 	"github.com/komari-monitor/komari/database/tasks"
 	"github.com/komari-monitor/komari/internal/metricstore"
 	"github.com/komari-monitor/komari/internal/sampling"
@@ -90,11 +89,11 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 		}
 		// Fetch only the metrics backing load_type. Unknown types keep the
 		// compatible full-query path; the later filter still zeroes other fields.
-		opts := recordsdb.RecordQueryOptions{
-			MetricNames: recordsdb.LoadTypeMetricNames(params.LoadType),
+		opts := metricstore.RecordQueryOptions{
+			MetricNames: metricstore.LoadTypeMetricNames(params.LoadType),
 			MaxPoints:   maxCount,
 		}
-		recs, err := recordsdb.QueryRecords(ctx, params.UUID, startTime, endTime, opts)
+		recs, err := metricstore.QueryRecords(ctx, params.UUID, startTime, endTime, opts)
 		if err != nil {
 			return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch records", err.Error())
 		}
@@ -327,7 +326,7 @@ func sampleEvenly[T any](in []T, k int) []T {
 type flatRecord struct {
 	Client string    `json:"client"`
 	Time   time.Time `json:"time"`
-	recordsdb.LoadProjection
+	metricstore.LoadProjection
 }
 
 func filterRecordsByLoadType(recs []models.Record, loadType string) []flatRecord {
@@ -336,7 +335,7 @@ func filterRecordsByLoadType(recs []models.Record, loadType string) []flatRecord
 		out = append(out, flatRecord{
 			Client:         r.Client,
 			Time:           r.Time,
-			LoadProjection: recordsdb.ProjectLoad(r, loadType),
+			LoadProjection: metricstore.ProjectLoad(r, loadType),
 		})
 	}
 	return out

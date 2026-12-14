@@ -3,7 +3,7 @@ package jsonrpc
 import (
 	"testing"
 
-	"github.com/komari-monitor/komari/pkg/metric"
+	"github.com/komari-monitor/komari/internal/metricstore"
 )
 
 func TestLocalDatabaseTotalRequiresTwoKnownLocalSizes(t *testing.T) {
@@ -30,12 +30,12 @@ func TestLocalDatabaseTotalRequiresTwoKnownLocalSizes(t *testing.T) {
 
 func TestDatabaseLocationForDriver(t *testing.T) {
 	tests := []struct {
-		driver metric.Driver
+		driver metricstore.Driver
 		want   string
 	}{
-		{driver: metric.DriverSQLite, want: databaseLocationLocal},
-		{driver: metric.DriverMySQL, want: databaseLocationExternal},
-		{driver: metric.DriverPostgreSQL, want: databaseLocationExternal},
+		{driver: metricstore.DriverSQLite, want: databaseLocationLocal},
+		{driver: metricstore.DriverMySQL, want: databaseLocationExternal},
+		{driver: metricstore.DriverPostgreSQL, want: databaseLocationExternal},
 		{driver: "", want: ""},
 	}
 	for _, test := range tests {

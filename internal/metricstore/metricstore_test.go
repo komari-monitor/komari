@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/komari-monitor/komari/database/models"
-	"github.com/komari-monitor/komari/pkg/metric"
 	v2 "github.com/komari-monitor/komari/protocol/v2"
 )
 
@@ -37,7 +36,7 @@ func TestDefaultRollupPolicy(t *testing.T) {
 }
 
 func TestBuildMetricConfigEnablesDefaultRollupPolicy(t *testing.T) {
-	cfg, err := buildMetricConfig(&MetricStoreConfig{
+	cfg, err := buildStoreConfig(&MetricStoreConfig{
 		Driver:      "sqlite",
 		DSN:         ":memory:",
 		TablePrefix: "metric_",
@@ -51,13 +50,13 @@ func TestBuildMetricConfigEnablesDefaultRollupPolicy(t *testing.T) {
 	if cfg.RollupPolicy.RawRetention != DefaultRollupRawRetention {
 		t.Fatalf("raw retention = %s, want %s", cfg.RollupPolicy.RawRetention, DefaultRollupRawRetention)
 	}
-	if cfg.SQLite.ReadPoolSize != 2 {
-		t.Fatalf("metric store read pool = %d, want fixed size 2", cfg.SQLite.ReadPoolSize)
+	if cfg.ReadPoolSize != 2 {
+		t.Fatalf("metric store read pool = %d, want fixed size 2", cfg.ReadPoolSize)
 	}
 }
 
 func TestBuildMetricConfigLeavesFinalRetentionToMetricDefinition(t *testing.T) {
-	cfg, err := buildMetricConfig(&MetricStoreConfig{
+	cfg, err := buildStoreConfig(&MetricStoreConfig{
 		Driver: "sqlite",
 		DSN:    ":memory:",
 	}, false)
@@ -72,7 +71,7 @@ func TestBuildMetricConfigLeavesFinalRetentionToMetricDefinition(t *testing.T) {
 }
 
 func TestBuildMetricConfigUsesCustomRollupRetention(t *testing.T) {
-	cfg, err := buildMetricConfig(&MetricStoreConfig{
+	cfg, err := buildStoreConfig(&MetricStoreConfig{
 		Driver:                           "sqlite",
 		DSN:                              ":memory:",
 		RollupMinuteRetentionMinutes:     30,
@@ -117,14 +116,14 @@ func TestBuildMetricConfigRejectsInvalidRollupRetention(t *testing.T) {
 		},
 	}
 	for i, cfg := range tests {
-		if _, err := buildMetricConfig(&cfg, false); err == nil {
+		if _, err := buildStoreConfig(&cfg, false); err == nil {
 			t.Fatalf("case %d: expected invalid rollup retention error", i)
 		}
 	}
 }
 
 func TestBuildMetricConfigDefaultsOmittedRollupRetention(t *testing.T) {
-	cfg, err := buildMetricConfig(&MetricStoreConfig{Driver: "sqlite", DSN: ":memory:"}, false)
+	cfg, err := buildStoreConfig(&MetricStoreConfig{Driver: "sqlite", DSN: ":memory:"}, false)
 	if err != nil {
 		t.Fatalf("build metric config: %v", err)
 	}
@@ -158,7 +157,7 @@ func TestConfigFromFingerprintPreservesRollupRetention(t *testing.T) {
 }
 
 func TestBuildMetricConfigAlwaysEnablesDownsampling(t *testing.T) {
-	cfg, err := buildMetricConfig(&MetricStoreConfig{
+	cfg, err := buildStoreConfig(&MetricStoreConfig{
 		Driver: "sqlite",
 		DSN:    ":memory:",
 	}, false)
@@ -173,22 +172,19 @@ func TestBuildMetricConfigAlwaysEnablesDownsampling(t *testing.T) {
 func TestGetPingRecordsReadsRollupsAfterRawCompaction(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
-	s, err := metric.Open(ctx, metric.SQLite(":memory:",
-		metric.WithMaxOpenConns(1),
-		metric.WithRollupPolicy(defaultRollupPolicy()),
-	))
+	s, err := Open(ctx, DefaultStoreConfig(DriverSQLite, ":memory:"))
 	if err != nil {
 		t.Fatalf("open metric store: %v", err)
 	}
 	defer s.Close()
-	if err := s.UpsertMetric(ctx, metric.Definition{
+	if err := s.UpsertMetric(ctx, Definition{
 		Name:          MetricPingLatency,
-		Type:          metric.TypeGauge,
+		Type:          TypeGauge,
 		RetentionDays: 30,
 	}); err != nil {
 		t.Fatalf("create ping metric: %v", err)
 	}
-	if err := s.WriteBatch(ctx, []metric.Point{
+	if err := s.WriteBatch(ctx, []Point{
 		{MetricName: MetricPingLatency, EntityID: "node-a", Timestamp: now.Add(-20 * time.Minute), Value: 20, Tags: map[string]string{"task_id": "7"}},
 		{MetricName: MetricPingLatency, EntityID: "node-a", Timestamp: now.Add(-10 * time.Minute), Value: 10, Tags: map[string]string{"task_id": "7"}},
 		{MetricName: MetricPingLatency, EntityID: "node-a", Timestamp: now.Add(-5 * time.Minute), Value: 5, Tags: map[string]string{"task_id": "7"}},
@@ -222,18 +218,18 @@ func TestGetPingRecordsReadsRollupsAfterRawCompaction(t *testing.T) {
 }
 
 func TestCreateMetricDefinitionsUsesExplicitRetentionAndPreservesOverrides(t *testing.T) {
-	if defaultBuiltinMetricRetentionDays != 1 {
-		t.Fatalf("default built-in metric retention = %d, want 1 day", defaultBuiltinMetricRetentionDays)
+	if defaultBuiltinRetentionDays != 1 {
+		t.Fatalf("default built-in metric retention = %d, want 1 day", defaultBuiltinRetentionDays)
 	}
 
 	ctx := context.Background()
-	s, err := metric.Open(ctx, metric.SQLite(":memory:", metric.WithMaxOpenConns(1)))
+	s, err := Open(ctx, DefaultStoreConfig(DriverSQLite, ":memory:"))
 	if err != nil {
 		t.Fatalf("open metric store: %v", err)
 	}
 	defer s.Close()
 
-	if err := createMetricDefinitions(ctx, s); err != nil {
+	if err := EnsureBuiltinMetricDefinitions(ctx, s); err != nil {
 		t.Fatalf("create definitions: %v", err)
 	}
 	defs, err := s.ListMetrics(ctx)
@@ -244,8 +240,8 @@ func TestCreateMetricDefinitionsUsesExplicitRetentionAndPreservesOverrides(t *te
 		t.Fatalf("definition count = %d, want 21", len(defs))
 	}
 	for _, def := range defs {
-		if def.RetentionDays != defaultBuiltinMetricRetentionDays {
-			t.Fatalf("%s retention = %d, want %d", def.Name, def.RetentionDays, defaultBuiltinMetricRetentionDays)
+		if def.RetentionDays != defaultBuiltinRetentionDays {
+			t.Fatalf("%s retention = %d, want %d", def.Name, def.RetentionDays, defaultBuiltinRetentionDays)
 		}
 	}
 
@@ -257,7 +253,7 @@ func TestCreateMetricDefinitionsUsesExplicitRetentionAndPreservesOverrides(t *te
 	if err := s.UpsertMetric(ctx, cpu); err != nil {
 		t.Fatalf("override cpu retention: %v", err)
 	}
-	if err := createMetricDefinitions(ctx, s); err != nil {
+	if err := EnsureBuiltinMetricDefinitions(ctx, s); err != nil {
 		t.Fatalf("recreate definitions: %v", err)
 	}
 	cpu, err = s.GetMetric(ctx, MetricCPU)
@@ -267,10 +263,10 @@ func TestCreateMetricDefinitionsUsesExplicitRetentionAndPreservesOverrides(t *te
 	if cpu.RetentionDays != 60 {
 		t.Fatalf("cpu retention = %d, want preserved override 60", cpu.RetentionDays)
 	}
-	if _, err := s.SetMetricRetention(ctx, MetricCPU, 0); err != nil {
+	if _, err := s.UpdateMetricRetention(ctx, MetricCPU, 0); err != nil {
 		t.Fatalf("disable cpu retention: %v", err)
 	}
-	if err := createMetricDefinitions(ctx, s); err != nil {
+	if err := EnsureBuiltinMetricDefinitions(ctx, s); err != nil {
 		t.Fatalf("refresh disabled definition: %v", err)
 	}
 	cpu, err = s.GetMetric(ctx, MetricCPU)
@@ -284,18 +280,18 @@ func TestCreateMetricDefinitionsUsesExplicitRetentionAndPreservesOverrides(t *te
 
 func TestCreateMetricDefinitionsKeepsExistingMetrics(t *testing.T) {
 	ctx := context.Background()
-	s, err := metric.Open(ctx, metric.SQLite(":memory:", metric.WithMaxOpenConns(1)))
+	s, err := Open(ctx, DefaultStoreConfig(DriverSQLite, ":memory:"))
 	if err != nil {
 		t.Fatalf("open metric store: %v", err)
 	}
 	defer s.Close()
-	if err := s.CreateMetric(ctx, metric.Definition{Name: "memory.total", Type: metric.TypeGauge, RetentionDays: 1}); err != nil {
+	if err := s.CreateMetric(ctx, Definition{Name: "memory.total", Type: TypeGauge, RetentionDays: 1}); err != nil {
 		t.Fatalf("create obsolete definition: %v", err)
 	}
-	if err := s.Write(ctx, metric.Point{MetricName: "memory.total", EntityID: "node-a", Timestamp: time.Now().UTC(), Value: 1024}); err != nil {
+	if err := s.Write(ctx, Point{MetricName: "memory.total", EntityID: "node-a", Timestamp: time.Now().UTC(), Value: 1024}); err != nil {
 		t.Fatalf("write obsolete point: %v", err)
 	}
-	if err := createMetricDefinitions(ctx, s); err != nil {
+	if err := EnsureBuiltinMetricDefinitions(ctx, s); err != nil {
 		t.Fatalf("refresh built-in definitions: %v", err)
 	}
 	definition, err := s.GetMetric(ctx, "memory.total")
@@ -305,7 +301,7 @@ func TestCreateMetricDefinitionsKeepsExistingMetrics(t *testing.T) {
 	if definition.RetentionDays != 1 {
 		t.Fatalf("existing retention = %d, want 1", definition.RetentionDays)
 	}
-	points, err := s.Query(ctx, metric.Query{MetricName: "memory.total", EntityID: "node-a", Start: time.Now().UTC().Add(-time.Hour), End: time.Now().UTC().Add(time.Hour)})
+	points, err := s.Query(ctx, Query{MetricName: "memory.total", EntityID: "node-a", Start: time.Now().UTC().Add(-time.Hour), End: time.Now().UTC().Add(time.Hour)})
 	if err != nil {
 		t.Fatalf("query existing points: %v", err)
 	}
@@ -316,13 +312,13 @@ func TestCreateMetricDefinitionsKeepsExistingMetrics(t *testing.T) {
 
 func TestCreateMetricDefinitionsUsesLegacySpanOnlyForNewDefinitions(t *testing.T) {
 	ctx := context.Background()
-	s, err := metric.Open(ctx, metric.SQLite(":memory:", metric.WithMaxOpenConns(1)))
+	s, err := Open(ctx, DefaultStoreConfig(DriverSQLite, ":memory:"))
 	if err != nil {
 		t.Fatalf("open metric store: %v", err)
 	}
 	defer s.Close()
 
-	if err := createMetricDefinitionsWithDefaultRetention(ctx, s, 10); err != nil {
+	if err := createBuiltinDefinitions(ctx, s, 10); err != nil {
 		t.Fatalf("create migration definitions: %v", err)
 	}
 	defs, err := s.ListMetrics(ctx)
@@ -343,7 +339,7 @@ func TestCreateMetricDefinitionsUsesLegacySpanOnlyForNewDefinitions(t *testing.T
 	if err := s.UpsertMetric(ctx, cpu); err != nil {
 		t.Fatalf("override CPU retention: %v", err)
 	}
-	if err := createMetricDefinitionsWithDefaultRetention(ctx, s, 20); err != nil {
+	if err := createBuiltinDefinitions(ctx, s, 20); err != nil {
 		t.Fatalf("refresh migration definitions: %v", err)
 	}
 	cpu, err = s.GetMetric(ctx, MetricCPU)
@@ -357,7 +353,7 @@ func TestCreateMetricDefinitionsUsesLegacySpanOnlyForNewDefinitions(t *testing.T
 
 func TestGetRetentionSummaryUsesAllMetricDefinitions(t *testing.T) {
 	ctx := context.Background()
-	s, err := metric.Open(ctx, metric.SQLite(":memory:", metric.WithMaxOpenConns(1)))
+	s, err := Open(ctx, DefaultStoreConfig(DriverSQLite, ":memory:"))
 	if err != nil {
 		t.Fatalf("open metric store: %v", err)
 	}
@@ -380,9 +376,9 @@ func TestGetRetentionSummaryUsesAllMetricDefinitions(t *testing.T) {
 	if empty.AllPositive || empty.MaxDays != 0 {
 		t.Fatalf("unexpected empty summary: %#v", empty)
 	}
-	for _, def := range []metric.Definition{
-		{Name: "short", Type: metric.TypeGauge, RetentionDays: 7},
-		{Name: "long", Type: metric.TypeGauge, RetentionDays: 60},
+	for _, def := range []Definition{
+		{Name: "short", Type: TypeGauge, RetentionDays: 7},
+		{Name: "long", Type: TypeGauge, RetentionDays: 60},
 	} {
 		if err := s.UpsertMetric(ctx, def); err != nil {
 			t.Fatalf("upsert %s: %v", def.Name, err)
@@ -395,7 +391,7 @@ func TestGetRetentionSummaryUsesAllMetricDefinitions(t *testing.T) {
 	if !summary.AllPositive || summary.MaxDays != 60 {
 		t.Fatalf("unexpected summary: %#v", summary)
 	}
-	if _, err := s.SetMetricRetention(ctx, "short", 0); err != nil {
+	if _, err := s.UpdateMetricRetention(ctx, "short", 0); err != nil {
 		t.Fatalf("disable short metric: %v", err)
 	}
 	summary, err = GetRetentionSummary(ctx)
@@ -407,33 +403,24 @@ func TestGetRetentionSummaryUsesAllMetricDefinitions(t *testing.T) {
 	}
 }
 
-func TestSummarizeRetentionDefinitionsRequiresEveryMetricToBePositive(t *testing.T) {
-	summary := summarizeRetentionDefinitions([]metric.Definition{
-		{Name: "enabled", RetentionDays: 30},
-		{Name: "disabled", RetentionDays: 0},
-		{Name: "long", RetentionDays: 60},
-	})
-	if summary.AllPositive || summary.MaxDays != 60 {
-		t.Fatalf("unexpected summary: %#v", summary)
-	}
-}
-
 func TestCompactCleansPointsOutsideFixedRawWindow(t *testing.T) {
 	ctx := context.Background()
-	s, err := metric.Open(ctx, metric.SQLite(":memory:", metric.WithMaxOpenConns(1), metric.WithRollupPolicy(metric.RollupPolicy{})))
+	cfg := DefaultStoreConfig(DriverSQLite, ":memory:")
+	cfg.RollupPolicy = RollupPolicy{}
+	s, err := Open(ctx, cfg)
 	if err != nil {
 		t.Fatalf("open metric store: %v", err)
 	}
-	if err := s.UpsertMetric(ctx, metric.Definition{
+	if err := s.UpsertMetric(ctx, Definition{
 		Name:          "raw.metric",
-		Type:          metric.TypeGauge,
+		Type:          TypeGauge,
 		RetentionDays: 1,
 	}); err != nil {
 		t.Fatalf("upsert metric: %v", err)
 	}
 
 	now := time.Now().UTC()
-	if err := s.WriteBatch(ctx, []metric.Point{
+	if err := s.WriteBatch(ctx, []Point{
 		{MetricName: "raw.metric", EntityID: "node", Timestamp: now.Add(-11 * time.Minute), Value: 1},
 		{MetricName: "raw.metric", EntityID: "node", Timestamp: now.Add(-30 * time.Second), Value: 2},
 	}); err != nil {
@@ -454,7 +441,7 @@ func TestCompactCleansPointsOutsideFixedRawWindow(t *testing.T) {
 	if _, err := Compact(ctx, now); err != nil {
 		t.Fatalf("compact: %v", err)
 	}
-	points, err := s.Query(ctx, metric.Query{
+	points, err := s.Query(ctx, Query{
 		MetricName: "raw.metric",
 		EntityID:   "node",
 		Start:      now.Add(-time.Hour),
@@ -471,23 +458,20 @@ func TestCompactCleansPointsOutsideFixedRawWindow(t *testing.T) {
 func TestRetentionCleanupReportsDeleteFailure(t *testing.T) {
 	ctx := context.Background()
 	dsn := filepath.Join(t.TempDir(), "compact.db")
-	s, err := metric.Open(ctx, metric.SQLite(dsn,
-		metric.WithMaxOpenConns(1),
-		metric.WithRollupPolicy(defaultRollupPolicy()),
-	))
+	s, err := Open(ctx, DefaultStoreConfig(DriverSQLite, dsn))
 	if err != nil {
 		t.Fatalf("open metric store: %v", err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
 	for _, name := range []string{"a.invalid", "b.healthy"} {
-		if err := s.CreateMetric(ctx, metric.Definition{Name: name, Type: metric.TypeGauge, RetentionDays: 1}); err != nil {
+		if err := s.CreateMetric(ctx, Definition{Name: name, Type: TypeGauge, RetentionDays: 1}); err != nil {
 			t.Fatalf("create metric %s: %v", name, err)
 		}
 	}
 
 	now := time.Date(2026, 7, 20, 12, 0, 0, 0, time.UTC)
 	old := now.Add(-48 * time.Hour)
-	if err := s.WriteBatch(ctx, []metric.Point{
+	if err := s.WriteBatch(ctx, []Point{
 		{MetricName: "a.invalid", EntityID: "node", Timestamp: old, Value: 1},
 		{MetricName: "b.healthy", EntityID: "node", Timestamp: old, Value: 2},
 	}); err != nil {
@@ -520,7 +504,7 @@ func TestRetentionCleanupReportsDeleteFailure(t *testing.T) {
 	if _, err := CleanupExpired(ctx, now); err == nil {
 		t.Fatal("expected retention cleanup to report the forced delete failure")
 	}
-	points, err := s.Query(ctx, metric.Query{
+	points, err := s.Query(ctx, Query{
 		MetricName: "b.healthy",
 		EntityID:   "node",
 		Start:      old.Add(-time.Minute),
@@ -536,14 +520,11 @@ func TestRetentionCleanupReportsDeleteFailure(t *testing.T) {
 
 func TestGetRecordsByClientAndTimeReadsRollupsAfterRawCompaction(t *testing.T) {
 	ctx := context.Background()
-	s, err := metric.Open(ctx, metric.SQLite(":memory:",
-		metric.WithMaxOpenConns(1),
-		metric.WithRollupPolicy(defaultRollupPolicy()),
-	))
+	s, err := Open(ctx, DefaultStoreConfig(DriverSQLite, ":memory:"))
 	if err != nil {
 		t.Fatalf("open metric store: %v", err)
 	}
-	if err := createMetricDefinitions(ctx, s); err != nil {
+	if err := EnsureBuiltinMetricDefinitions(ctx, s); err != nil {
 		t.Fatalf("create metric definitions: %v", err)
 	}
 
@@ -607,43 +588,5 @@ func TestGetRecordsByClientAndTimeReadsRollupsAfterRawCompaction(t *testing.T) {
 	}
 	if len(all) != 1 || all[0].Client != rec.Client || all[0].Cpu == 0 {
 		t.Fatalf("all-client records were not reconstructed from rollup: %#v", all)
-	}
-}
-
-func TestGetRecordMetricMaxByClientAndTimeQueriesOnlySelectedMetric(t *testing.T) {
-	ctx := context.Background()
-	s, err := metric.Open(ctx, metric.SQLite(":memory:",
-		metric.WithMaxOpenConns(1),
-		metric.WithRollupPolicy(defaultRollupPolicy()),
-	))
-	if err != nil {
-		t.Fatalf("open metric store: %v", err)
-	}
-	defer s.Close()
-	if err := createMetricDefinitions(ctx, s); err != nil {
-		t.Fatalf("create metric definitions: %v", err)
-	}
-
-	base := time.Now().UTC().Truncate(time.Minute).Add(-time.Minute)
-	if err := s.WriteBatch(ctx, []metric.Point{
-		{MetricName: MetricCPU, EntityID: "node-a", Timestamp: base.Add(10 * time.Second), Value: 10},
-		{MetricName: MetricCPU, EntityID: "node-a", Timestamp: base.Add(20 * time.Second), Value: 90},
-		{MetricName: MetricRAM, EntityID: "node-a", Timestamp: base.Add(20 * time.Second), Value: 123456},
-	}); err != nil {
-		t.Fatalf("write metric points: %v", err)
-	}
-
-	got, err := getRecordMetricMaxByClientAndTimeFromSeries(ctx, s, "node-a", "cpu", base, base.Add(time.Minute))
-	if err != nil {
-		t.Fatalf("get CPU max records: %v", err)
-	}
-	if len(got) != 1 {
-		t.Fatalf("record count = %d, want 1: %#v", len(got), got)
-	}
-	if got[0].Cpu != 90 {
-		t.Fatalf("CPU max = %v, want 90", got[0].Cpu)
-	}
-	if got[0].Ram != 0 {
-		t.Fatalf("unselected RAM value = %d, want 0", got[0].Ram)
 	}
 }

@@ -4,19 +4,53 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 )
 
-// Handler 方法签名：返回 result (成功) 或 *JsonRpcError (失败)
+// Handler handles one JSON-RPC method call.
 type Handler func(ctx context.Context, req *JsonRpcRequest) (any, *JsonRpcError)
 
+type ParamMeta struct {
+	Name        string `json:"name"`
+	Type        string `json:"type,omitempty"`
+	Required    bool   `json:"required,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+type MethodMeta struct {
+	Name        string      `json:"name"`
+	Summary     string      `json:"summary,omitempty"`
+	Description string      `json:"description,omitempty"`
+	Params      []ParamMeta `json:"params,omitempty"`
+	Returns     string      `json:"returns,omitempty"`
+	Example     any         `json:"example,omitempty"`
+}
+
+type methodEntry struct {
+	handler   Handler
+	meta      *MethodMeta
+	scope     string
+	hasScope  bool
+	sensitive bool
+}
+
 var (
-	muHandlers sync.RWMutex
-	handlers   = map[string]Handler{}
+	regMu    sync.RWMutex
+	registry = map[string]*methodEntry{}
 )
 
-// Register 注册方法。重复注册返回错误。保留前缀 "rpc." 禁止外部注册。
+func entryLocked(method string) *methodEntry {
+	e := registry[method]
+	if e == nil {
+		e = &methodEntry{}
+		registry[method] = e
+	}
+	return e
+}
+
+// Register registers a method handler; prefix "rpc." is reserved for internal methods.
 func Register(method string, h Handler) error {
 	method = strings.TrimSpace(method)
 	if method == "" {
@@ -25,55 +59,251 @@ func Register(method string, h Handler) error {
 	if strings.HasPrefix(method, "rpc.") {
 		return errors.New("method prefix 'rpc.' is reserved")
 	}
-	muHandlers.Lock()
-	if _, exists := handlers[method]; exists {
-		muHandlers.Unlock()
+	regMu.Lock()
+	defer regMu.Unlock()
+	e := entryLocked(method)
+	if e.handler != nil {
 		return fmt.Errorf("method already registered: %s", method)
 	}
-	handlers[method] = h
-	muHandlers.Unlock()
-	// Every registered method must be inspectable through rpc.help, including
-	// plugin-owned methods that do not provide explicit metadata.
-	ensureMeta(method)
+	e.handler = h
+	if e.meta == nil {
+		e.meta = &MethodMeta{Name: method}
+	}
 	return nil
 }
 
-// MustRegister 便捷注册（panic on error）
 func MustRegister(method string, h Handler) {
 	if err := Register(method, h); err != nil {
 		panic(err)
 	}
 }
 
-// Unregister 注销已注册的方法，并清理其元数据。
-// 保留前缀 "rpc." 的内部方法禁止注销。返回是否存在并被移除。
-// 主要供插件卸载时动态移除其注册的方法。
+func RegisterMeta(name string, meta *MethodMeta) {
+	if name == "" || meta == nil {
+		return
+	}
+	if meta.Name == "" {
+		meta.Name = name
+	}
+	regMu.Lock()
+	entryLocked(name).meta = meta
+	regMu.Unlock()
+}
+
+func RegisterWithMeta(method string, h Handler, meta *MethodMeta) error {
+	if err := Register(method, h); err != nil {
+		return err
+	}
+	if meta != nil {
+		RegisterMeta(method, meta)
+	}
+	return nil
+}
+
+// Unregister removes a registered handler and its metadata (for plugin unload).
 func Unregister(method string) bool {
 	method = strings.TrimSpace(method)
 	if method == "" || strings.HasPrefix(method, "rpc.") {
 		return false
 	}
-	muHandlers.Lock()
-	_, exists := handlers[method]
-	if exists {
-		delete(handlers, method)
+	regMu.Lock()
+	defer regMu.Unlock()
+	e := registry[method]
+	if e == nil || e.handler == nil {
+		return false
 	}
-	muHandlers.Unlock()
-	if exists {
-		muMetas.Lock()
-		delete(methodMetas, method)
-		muMetas.Unlock()
+	e.handler = nil
+	e.meta = nil
+	if !e.hasScope && !e.sensitive {
+		delete(registry, method)
 	}
-	return exists
+	return true
 }
 
-// ListMethods 列出当前已注册的方法名（副本）
 func ListMethods() []string {
-	muHandlers.RLock()
-	defer muHandlers.RUnlock()
-	res := make([]string, 0, len(handlers))
-	for k := range handlers {
-		res = append(res, k)
+	regMu.RLock()
+	defer regMu.RUnlock()
+	res := make([]string, 0, len(registry))
+	for k, e := range registry {
+		if e.handler != nil {
+			res = append(res, k)
+		}
 	}
 	return res
+}
+
+func RegisterMethodScope(method, scope string) {
+	regMu.Lock()
+	e := entryLocked(method)
+	e.scope = scope
+	e.hasScope = true
+	regMu.Unlock()
+}
+
+// RequiredScope returns the required API key scope for an admin RPC method.
+// Unregistered methods fail closed to ScopeFullAdmin ("*").
+func RequiredScope(method string) string {
+	regMu.RLock()
+	defer regMu.RUnlock()
+	e := registry[method]
+	if e == nil || !e.hasScope || e.scope == "" {
+		return ScopeFullAdmin
+	}
+	return e.scope
+}
+
+func HasExplicitMethodScope(method string) bool {
+	regMu.RLock()
+	defer regMu.RUnlock()
+	e := registry[method]
+	return e != nil && e.hasScope
+}
+
+func MarkSensitive(method string) {
+	regMu.Lock()
+	entryLocked(method).sensitive = true
+	regMu.Unlock()
+}
+
+func IsSensitive(method string) bool {
+	regMu.RLock()
+	defer regMu.RUnlock()
+	e := registry[method]
+	return e != nil && e.sensitive
+}
+
+func Invoke(method string, params any) (any, *JsonRpcError) {
+	req := &JsonRpcRequest{Version: RPC_VERSION, Method: method, Params: params}
+	if e := req.Validate(); e != nil {
+		return nil, e
+	}
+	h := lookupHandler(method)
+	if h == nil {
+		return nil, &JsonRpcError{Code: MethodNotFound, Message: "method not found", Data: method}
+	}
+	return h(context.Background(), req)
+}
+
+func Call(id any, method string, params any) *JsonRpcResponse {
+	return CallWithContext(context.Background(), id, method, params)
+}
+
+func CallWithContext(ctx context.Context, id any, method string, params any) *JsonRpcResponse {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req := &JsonRpcRequest{Version: RPC_VERSION, Method: method, Params: params, ID: id}
+	if e := req.Validate(); e != nil {
+		return ErrorResponse(id, e.Code, e.Message, e.Data)
+	}
+	h := lookupHandler(method)
+	if h == nil {
+		return ErrorResponse(id, MethodNotFound, "method not found", method)
+	}
+	result, jerr := h(ctx, req)
+	if jerr != nil {
+		return ErrorResponse(id, jerr.Code, jerr.Message, jerr.Data)
+	}
+	return SuccessResponse(id, result)
+}
+
+func lookupHandler(method string) Handler {
+	regMu.RLock()
+	defer regMu.RUnlock()
+	if e := registry[method]; e != nil {
+		return e.handler
+	}
+	return nil
+}
+
+func registerInternal(method string, h Handler, meta *MethodMeta) {
+	if !strings.HasPrefix(method, "rpc.") {
+		method = "rpc." + method
+	}
+	if meta == nil {
+		meta = &MethodMeta{Name: method}
+	} else if meta.Name == "" {
+		meta.Name = method
+	}
+	regMu.Lock()
+	e := entryLocked(method)
+	if e.handler == nil {
+		e.handler = h
+	}
+	e.meta = meta
+	regMu.Unlock()
+}
+
+func listMetas(includeInternal bool) []*MethodMeta {
+	regMu.RLock()
+	out := make([]*MethodMeta, 0, len(registry))
+	for name, e := range registry {
+		if e.handler == nil || (!includeInternal && strings.HasPrefix(name, "rpc.")) {
+			continue
+		}
+		if e.meta != nil {
+			out = append(out, &MethodMeta{Name: e.meta.Name, Summary: e.meta.Summary})
+		} else {
+			out = append(out, &MethodMeta{Name: name})
+		}
+	}
+	regMu.RUnlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func init() {
+	registerInternal("rpc.methods", func(_ context.Context, req *JsonRpcRequest) (any, *JsonRpcError) {
+		var params struct {
+			ShowInternal bool `json:"internal"`
+		}
+		req.BindParams(&params)
+		all := ListMethods()
+		out := make([]string, 0, len(all))
+		for _, m := range all {
+			if params.ShowInternal || !strings.HasPrefix(m, "rpc.") {
+				out = append(out, m)
+			}
+		}
+		sort.Strings(out)
+		return out, nil
+	}, &MethodMeta{
+		Name:        "rpc.methods",
+		Summary:     "List methods",
+		Description: "Return the list of currently callable methods. By default, internal methods are not included. Pass internal=true to include them.",
+		Params:      []ParamMeta{{Name: "internal", Type: "bool", Description: "Whether to include internal rpc.* methods"}},
+		Returns:     "[]string",
+	})
+	registerInternal("rpc.version", func(_ context.Context, _ *JsonRpcRequest) (any, *JsonRpcError) {
+		return RPC_VERSION, nil
+	}, &MethodMeta{Name: "rpc.version", Summary: "Return the RPC version", Returns: "string"})
+	registerInternal("rpc.ping", func(_ context.Context, _ *JsonRpcRequest) (any, *JsonRpcError) {
+		return "pong", nil
+	}, &MethodMeta{Name: "rpc.ping", Summary: "Health check, returns pong", Returns: "string"})
+	registerInternal("rpc.help", func(_ context.Context, req *JsonRpcRequest) (any, *JsonRpcError) {
+		var params struct {
+			Method string `json:"method"`
+		}
+		req.BindParams(&params)
+		if params.Method != "" {
+			regMu.RLock()
+			e := registry[params.Method]
+			var meta *MethodMeta
+			if e != nil && e.handler != nil {
+				meta = e.meta
+			}
+			regMu.RUnlock()
+			if meta == nil {
+				return nil, MakeError(InvalidRequest, "method not found", nil)
+			}
+			return meta, nil
+		}
+		return listMetas(true), nil
+	}, &MethodMeta{
+		Name:        "rpc.help",
+		Summary:     "Get method help",
+		Description: "Returns detailed metadata for the specified method if given.",
+		Params:      []ParamMeta{{Name: "method", Type: "string", Description: "Target method name (mutually exclusive with list)"}},
+		Returns:     "MethodMeta",
+	})
 }

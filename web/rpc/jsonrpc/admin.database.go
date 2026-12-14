@@ -9,7 +9,6 @@ import (
 	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/internal/metricstore"
-	"github.com/komari-monitor/komari/pkg/metric"
 	"github.com/komari-monitor/komari/pkg/rpc"
 )
 
@@ -156,7 +155,7 @@ func mainDatabaseStatus() databaseStorageStatus {
 	status := databaseStorageStatus{
 		Driver:   flags.NormalizeDatabaseType(flags.DatabaseType),
 		Location: databaseLocationLocal,
-		Action:   string(metric.MaintenanceVacuum),
+		Action:   string(metricstore.MaintenanceVacuum),
 	}
 	size, err := dbcore.StorageSize()
 	if err != nil {
@@ -233,8 +232,8 @@ func maintainMonitoringDatabase(ctx context.Context) databaseMaintenanceResult {
 	return result
 }
 
-func databaseLocationForDriver(driver metric.Driver) string {
-	if driver == metric.DriverSQLite {
+func databaseLocationForDriver(driver metricstore.Driver) string {
+	if driver == metricstore.DriverSQLite {
 		return databaseLocationLocal
 	}
 	if driver == "" {

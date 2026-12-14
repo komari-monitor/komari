@@ -5,13 +5,11 @@ import (
 	"errors"
 	"testing"
 	"time"
-
-	"github.com/komari-monitor/komari/pkg/metric"
 )
 
 func TestInspectAndReclaimStorage(t *testing.T) {
 	ctx := context.Background()
-	s, err := metric.Open(ctx, metric.SQLite(":memory:"))
+	s, err := Open(ctx, DefaultStoreConfig(DriverSQLite, ":memory:"))
 	if err != nil {
 		t.Fatalf("open metric store: %v", err)
 	}
@@ -21,7 +19,7 @@ func TestInspectAndReclaimStorage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("inspect storage: %v", err)
 	}
-	if info.Driver != metric.DriverSQLite || info.Action != metric.MaintenanceVacuum {
+	if info.Driver != DriverSQLite || info.Action != MaintenanceVacuum {
 		t.Fatalf("unexpected storage info: %#v", info)
 	}
 	if info.Size != 0 {
@@ -32,7 +30,7 @@ func TestInspectAndReclaimStorage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reclaim space: %v", err)
 	}
-	if result.Driver != metric.DriverSQLite || result.Action != metric.MaintenanceVacuum {
+	if result.Driver != DriverSQLite || result.Action != MaintenanceVacuum {
 		t.Fatalf("unexpected maintenance result: %#v", result)
 	}
 	if result.BeforeSizeError != nil || result.AfterSizeError != nil {
@@ -41,13 +39,13 @@ func TestInspectAndReclaimStorage(t *testing.T) {
 }
 
 func TestReclaimSpaceWaitsForStore(t *testing.T) {
-	s, err := metric.Open(context.Background(), metric.SQLite(":memory:"))
+	s, err := Open(context.Background(), DefaultStoreConfig(DriverSQLite, ":memory:"))
 	if err != nil {
 		t.Fatalf("open metric store: %v", err)
 	}
 	installTestStore(t, s)
 
-	if err := storeOperations.AcquireShared(context.Background()); err != nil {
+	if err := storeOperations.Acquire(context.Background(), 1); err != nil {
 		t.Fatalf("acquire shared store operation gate: %v", err)
 	}
 	done := make(chan struct{})
@@ -64,7 +62,7 @@ func TestReclaimSpaceWaitsForStore(t *testing.T) {
 		t.Fatal("reclaim returned while another operation held the gate")
 	case <-time.After(25 * time.Millisecond):
 	}
-	storeOperations.ReleaseShared()
+	storeOperations.Release(1)
 	select {
 	case <-done:
 	case <-time.After(time.Second):
@@ -73,7 +71,7 @@ func TestReclaimSpaceWaitsForStore(t *testing.T) {
 	if reclaimErr != nil {
 		t.Fatalf("reclaim error: %v", reclaimErr)
 	}
-	if result.Driver != metric.DriverSQLite || result.Action != metric.MaintenanceVacuum {
+	if result.Driver != DriverSQLite || result.Action != MaintenanceVacuum {
 		t.Fatalf("reclaim result lost store metadata: %#v", result)
 	}
 	if result.BeforeSizeError != nil || result.AfterSizeError != nil {
@@ -84,10 +82,10 @@ func TestReclaimSpaceWaitsForStore(t *testing.T) {
 	if _, err := Compact(compactCtx, time.Now()); err != nil {
 		t.Fatalf("compact should not wait for report writes: %v", err)
 	}
-	if !compactOperations.TryAcquire() {
+	if !compactOperations.TryAcquire(storeOperationGateWeight) {
 		t.Fatal("acquire compact operation gate")
 	}
-	defer compactOperations.Release()
+	defer releaseExclusive(compactOperations)
 	if _, err := Compact(context.Background(), time.Now()); !errors.Is(err, ErrCompactInProgress) {
 		t.Fatalf("overlapping compact error = %v, want %v", err, ErrCompactInProgress)
 	}
@@ -113,7 +111,7 @@ func TestInspectStorageRequiresInitializedStore(t *testing.T) {
 }
 
 func TestCloseStoreContextCancelsMigrationBeforeTakingStoreLock(t *testing.T) {
-	s, err := metric.Open(context.Background(), metric.SQLite(":memory:"))
+	s, err := Open(context.Background(), DefaultStoreConfig(DriverSQLite, ":memory:"))
 	if err != nil {
 		t.Fatalf("open metric store: %v", err)
 	}
@@ -121,7 +119,7 @@ func TestCloseStoreContextCancelsMigrationBeforeTakingStoreLock(t *testing.T) {
 
 	migrationCtx, cancelMigration := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	if !storeOperations.TryAcquire() {
+	if !storeOperations.TryAcquire(storeOperationGateWeight) {
 		t.Fatal("acquire store operation gate")
 	}
 	storeMigMu.Lock()
@@ -131,7 +129,7 @@ func TestCloseStoreContextCancelsMigrationBeforeTakingStoreLock(t *testing.T) {
 
 	go func() {
 		<-migrationCtx.Done()
-		storeOperations.Release()
+		releaseExclusive(storeOperations)
 		storeMigMu.Lock()
 		storeMigCancel = nil
 		storeMigDone = nil
@@ -153,10 +151,10 @@ func TestCloseStoreContextCancelsMigrationBeforeTakingStoreLock(t *testing.T) {
 }
 
 func TestStoreOperationWaitsRespectContext(t *testing.T) {
-	if !storeOperations.TryAcquire() {
+	if !storeOperations.TryAcquire(storeOperationGateWeight) {
 		t.Fatal("acquire store operation gate")
 	}
-	defer storeOperations.Release()
+	defer releaseExclusive(storeOperations)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -171,7 +169,7 @@ func TestStoreOperationWaitsRespectContext(t *testing.T) {
 	}
 }
 
-func installTestStore(t *testing.T, s *metric.Store) {
+func installTestStore(t *testing.T, s *Store) {
 	t.Helper()
 	storeMigMu.Lock()
 	previousClosing := storeClosing

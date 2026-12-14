@@ -14,10 +14,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/dbcore"
-	"github.com/komari-monitor/komari/internal/metricstore"
 	appconfig "github.com/komari-monitor/komari/internal/config"
+	"github.com/komari-monitor/komari/internal/metricstore"
 	"github.com/komari-monitor/komari/internal/migrations"
-	"github.com/komari-monitor/komari/pkg/metric"
 	"github.com/komari-monitor/komari/web/api"
 	publicapi "github.com/komari-monitor/komari/web/api/public"
 	jsonrpc "github.com/komari-monitor/komari/web/rpc/jsonrpc"
@@ -213,7 +212,7 @@ func (c *Controller) startLegacy(ctx *gin.Context) {
 		return
 	}
 	driver := metricstore.ResolveDriverFromConfig(cfg.Driver, cfg.DSN)
-	if driver == metric.DriverSQLite && summary.ServerCount > 5 && summary.RetentionDays > 7 && !request.ConfirmSQLiteRisk {
+	if driver == metricstore.DriverSQLite && summary.ServerCount > 5 && summary.RetentionDays > 7 && !request.ConfirmSQLiteRisk {
 		api.RespondError(ctx, http.StatusConflict, "SQLite risk confirmation is required")
 		return
 	}
@@ -493,11 +492,11 @@ func structureProgressPercent(progress metricstore.RestructureProgress) float64 
 func metricConfig(requestedDriver, requestedDSN string) (*metricstore.MetricStoreConfig, error) {
 	requestedDriver = strings.ToLower(strings.TrimSpace(requestedDriver))
 	requestedDSN = strings.TrimSpace(requestedDSN)
-	if requestedDriver != string(metric.DriverSQLite) && requestedDriver != string(metric.DriverMySQL) && requestedDriver != string(metric.DriverPostgreSQL) {
+	if requestedDriver != string(metricstore.DriverSQLite) && requestedDriver != string(metricstore.DriverMySQL) && requestedDriver != string(metricstore.DriverPostgreSQL) {
 		return nil, fmt.Errorf("driver must be sqlite, mysql, or postgresql")
 	}
 	if requestedDSN == "" {
-		if requestedDriver != string(metric.DriverSQLite) {
+		if requestedDriver != string(metricstore.DriverSQLite) {
 			return nil, fmt.Errorf("dsn is required for remote databases")
 		}
 		requestedDSN = "./data/metrics.db"

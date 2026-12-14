@@ -347,14 +347,20 @@ func (m *Manager) dropInstance(short string, inst *Instance) {
 	}
 	delete(m.instances, short)
 	m.mu.Unlock()
-	_ = m.unregisterNotificationChannels(inst)
+	_ = m.detachInstance(short, inst)
+}
+
+func (m *Manager) detachInstance(short string, inst *Instance) error {
+	err := m.unregisterNotificationChannels(inst)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	inst.mu.Lock()
 	for method := range inst.rpcMethods {
 		rpc.Unregister(method)
 	}
-	removeCronJobs(inst.cronJobs)
+	for _, name := range inst.cronJobs {
+		scheduler.Remove(name)
+	}
 	inst.runtime = nil
 	inst.host = nil
 	clear(inst.handlers)
@@ -364,15 +370,7 @@ func (m *Manager) dropInstance(short string, inst *Instance) {
 	inst.mu.Unlock()
 	m.removeHooksLocked(short)
 	m.removeInjectsLocked(short)
-}
-
-// removeCronJobs cancels and forgets the scheduler jobs of one plugin load.
-// It runs with the instance lock held; scheduler.Remove only takes the
-// scheduler's own lock, so no lock cycle is possible.
-func removeCronJobs(names []string) {
-	for _, name := range names {
-		scheduler.Remove(name)
-	}
+	return err
 }
 
 // unload stops one plugin. The instance is claimed (removed from the map)
@@ -395,32 +393,14 @@ func (m *Manager) unload(short string) error {
 	rt := inst.runtime
 	inst.mu.RUnlock()
 	var unloadErr error
-	if rt != nil {
-		if rt.HasFunction("unload") {
-			if err := rt.CallVoid("unload"); err != nil {
-				unloadErr = fmt.Errorf("plugin %q unload() failed: %w", short, err)
-			}
+	if rt != nil && rt.HasFunction("unload") {
+		if err := rt.CallVoid("unload"); err != nil {
+			unloadErr = fmt.Errorf("plugin %q unload() failed: %w", short, err)
 		}
 	}
-	if err := m.unregisterNotificationChannels(inst); err != nil && unloadErr == nil {
+	if err := m.detachInstance(short, inst); err != nil && unloadErr == nil {
 		unloadErr = err
 	}
-	m.mu.Lock()
-	inst.mu.Lock()
-	for method := range inst.rpcMethods {
-		rpc.Unregister(method)
-	}
-	removeCronJobs(inst.cronJobs)
-	inst.runtime = nil
-	inst.host = nil
-	clear(inst.handlers)
-	clear(inst.statics)
-	clear(inst.rpcMethods)
-	inst.cronJobs = nil
-	inst.mu.Unlock()
-	m.removeHooksLocked(short)
-	m.removeInjectsLocked(short)
-	m.mu.Unlock()
 	if rt != nil {
 		rt.Close()
 	}
@@ -490,6 +470,21 @@ func (m *Manager) setEnabled(short string, enabled, approved bool) error {
 	return nil
 }
 
+func (m *Manager) loadApproved(short string, st PluginState) error {
+	info, err := readManifest(filepath.Join(DataDir, short))
+	if err != nil {
+		return m.disableWithError(short, st, err)
+	}
+	if permissionsRequireApproval(info.Permissions) &&
+		st.ApprovedPermissionsHash != approvalPermissionsHash(info.Permissions) {
+		return m.disableWithError(short, st, ErrPermissionApprovalRequired)
+	}
+	if err := m.load(short); err != nil {
+		return m.disableWithError(short, st, err)
+	}
+	return nil
+}
+
 func (m *Manager) loadAll() error {
 	entries, err := os.ReadDir(DataDir)
 	if err != nil {
@@ -508,19 +503,8 @@ func (m *Manager) loadAll() error {
 		if !st.Enabled || m.instanceFor(short) != nil {
 			continue
 		}
-		info, err := readManifest(filepath.Join(DataDir, short))
-		if err != nil {
-			errs = append(errs, m.disableWithError(short, st, err))
-			continue
-		}
-		if permissionsRequireApproval(info.Permissions) &&
-			st.ApprovedPermissionsHash != approvalPermissionsHash(info.Permissions) {
-			errs = append(errs, m.disableWithError(short, st, ErrPermissionApprovalRequired))
-			continue
-		}
-		if err := m.load(short); err != nil {
-			errs = append(errs, m.disableWithError(short, st, err))
-			continue
+		if err := m.loadApproved(short, st); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
@@ -531,16 +515,8 @@ func (m *Manager) loadAll() error {
 // plugin and keeps the error visible, mirroring the startup load path.
 func (m *Manager) restartPlugin(short string) error {
 	st := m.stateStore().get(short)
-	info, err := readManifest(filepath.Join(DataDir, short))
-	if err != nil {
-		return m.disableWithError(short, st, err)
-	}
-	if permissionsRequireApproval(info.Permissions) &&
-		st.ApprovedPermissionsHash != approvalPermissionsHash(info.Permissions) {
-		return m.disableWithError(short, st, ErrPermissionApprovalRequired)
-	}
-	if err := m.load(short); err != nil {
-		return m.disableWithError(short, st, err)
+	if err := m.loadApproved(short, st); err != nil {
+		return err
 	}
 	st.Enabled = true
 	st.LastError = ""

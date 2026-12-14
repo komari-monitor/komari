@@ -7,10 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/komari-monitor/komari/pkg/metric"
+	"github.com/komari-monitor/komari/database/models"
 )
 
-// QueryMode selects exact samples, adaptive series, or exclusive-boundary lookups.
 type QueryMode string
 
 const (
@@ -42,38 +41,6 @@ const (
 	RoundCeil  IntervalRounding = "ceil"
 )
 
-// EntityScope deliberately distinguishes an empty authorized set from all entities.
-// All and IDs are mutually exclusive. IDs are deduplicated without modifying callers.
-type EntityScope struct {
-	All bool
-	IDs []string
-}
-type MetricSpec struct {
-	Name         string
-	Aggregations []metric.Aggregation
-	// Positive intervals are explicit and are preserved, even for historical data.
-	Interval time.Duration
-	// Zero inherits Budget.PerSeries, then 500. -1 disables adaptive downsampling:
-	// a zero Interval then selects the finest compatible tier, not a whole-window bucket.
-	MaxPoints int
-}
-
-// PointBudget controls adaptive interval planning, not a raw-row SQL LIMIT.
-// Total divides the point target across entities (metrics may be columns of one
-// legacy record); it is not a hard cap across metrics, aggregations or tag variants.
-// Raw queries and explicit intervals retain their exact historical semantics.
-// Response adapters can impose their existing final sampling policy separately.
-type PointBudget struct {
-	Total     int
-	PerSeries int
-}
-type FillPolicy struct {
-	Gaps               bool
-	PingNegativeAsNull bool
-}
-
-// QueryProjection controls retained result representations. The default keeps all
-// source data for compatibility; chart requires Fill and retains only Filled.
 type QueryProjection string
 
 const (
@@ -81,20 +48,41 @@ const (
 	ProjectionChart QueryProjection = "chart"
 )
 
+type EntityScope struct {
+	All bool
+	IDs []string
+}
+
+type MetricSpec struct {
+	Name         string
+	Aggregations []Aggregation
+	Interval     time.Duration
+	MaxPoints    int
+}
+
+type PointBudget struct {
+	Total     int
+	PerSeries int
+}
+
+type FillPolicy struct {
+	Gaps               bool
+	PingNegativeAsNull bool
+}
+
 type MetricsQuery struct {
-	// Output omissions are opt-in; filtering and aggregation identity are unchanged.
 	OmitTags           bool
 	OmitLabels         bool
 	CompactDefinitions bool
 	Projection         QueryProjection
-	Store              *metric.Store
+	Store              *Store
 	Mode               QueryMode
 	Source             QuerySource
 	Entities           EntityScope
 	Specs              []MetricSpec
 	Start, End         time.Time
 	Tags               map[string]string
-	Order              metric.Order
+	Order              Order
 	Grouping           QueryGrouping
 	Budget             PointBudget
 	Rounding           IntervalRounding
@@ -102,23 +90,25 @@ type MetricsQuery struct {
 	AllowMissing       bool
 	Now                time.Time
 }
+
 type MetricsResult struct {
-	Definitions map[string]metric.Definition
-	Raw         map[string][]metric.Point
-	Values      map[string]map[metric.Aggregation][]metric.AggregatePoint
+	Definitions map[string]Definition
+	Raw         map[string][]Point
+	Values      map[string]map[Aggregation][]AggregatePoint
 	Intervals   map[string]time.Duration
 	IsRaw       bool
 	Filled      []MetricSeries
-	// Latest is keyed by metric name, then entity; missing samples are absent.
-	Latest map[string]map[string]metric.Point
+	Latest      map[string]map[string]Point
 }
+
 type MetricSeries struct {
 	MetricName, EntityID string
-	Aggregation          metric.Aggregation
+	Aggregation          Aggregation
 	Tags                 map[string]string
 	Interval             time.Duration
 	Points               []MetricValue
 }
+
 type MetricValue struct {
 	Time         time.Time
 	Value        *float64
@@ -126,36 +116,24 @@ type MetricValue struct {
 	Tags, Labels map[string]string
 }
 
-// DownsampleInterval returns a standard interval that keeps rangeDuration
-// within about maxPoints buckets, never finer than one second. roundUp is used
-// by point budgets: flooring can exceed the budget, while compatibility queries
-// preserve the historical floor behavior.
-func DownsampleInterval(rangeDuration time.Duration, maxPoints int, roundUp bool) time.Duration {
-	if maxPoints < 1 {
-		maxPoints = 1
-	}
-	points := time.Duration(maxPoints)
-	interval := (rangeDuration + points - 1) / points
-	if interval < time.Second {
-		return time.Second
-	}
-	if roundUp {
-		return metric.CeilStandardInterval(interval)
-	}
-	return metric.FloorStandardInterval(interval)
+func UsesRawWindow(start, end, now time.Time) bool {
+	return end.Sub(start) <= DefaultRollupRawRetention && end.After(now.Add(-DefaultRollupRawRetention))
 }
 
-// QueryMetrics is the shared query policy boundary. Raw and aggregate slices are
-// transferred directly from batch primitives; nullable chart data is allocated only
-// when explicitly requested by Fill. All work uses ctx and one captured clock.
 func QueryMetrics(ctx context.Context, req MetricsQuery) (MetricsResult, error) {
 	if ctx == nil {
-		return MetricsResult{}, fmt.Errorf("%w: context is required", metric.ErrInvalidArgument)
+		return MetricsResult{}, fmt.Errorf("%w: context is required", ErrInvalidArgument)
 	}
 	if err := ctx.Err(); err != nil {
 		return MetricsResult{}, err
 	}
-	result := MetricsResult{Definitions: map[string]metric.Definition{}, Raw: map[string][]metric.Point{}, Values: map[string]map[metric.Aggregation][]metric.AggregatePoint{}, Intervals: map[string]time.Duration{}, Latest: map[string]map[string]metric.Point{}}
+	res := MetricsResult{
+		Definitions: map[string]Definition{},
+		Raw:         map[string][]Point{},
+		Values:      map[string]map[Aggregation][]AggregatePoint{},
+		Intervals:   map[string]time.Duration{},
+		Latest:      map[string]map[string]Point{},
+	}
 	if req.Mode == "" {
 		req.Mode = QuerySeries
 	}
@@ -166,13 +144,13 @@ func QueryMetrics(ctx context.Context, req MetricsQuery) (MetricsResult, error) 
 		req.Grouping = GroupMerged
 	}
 	if req.Order == "" {
-		req.Order = metric.OrderAsc
+		req.Order = OrderAsc
 	}
 	if req.Rounding == "" {
 		req.Rounding = RoundFloor
 	}
 	if err := validateMetricsQuery(req); err != nil {
-		return result, err
+		return res, err
 	}
 	now := req.Now
 	if now.IsZero() {
@@ -180,179 +158,183 @@ func QueryMetrics(ctx context.Context, req MetricsQuery) (MetricsResult, error) 
 	}
 	now = now.UTC()
 	req.Start, req.End = req.Start.UTC(), req.End.UTC()
-	req.Entities.IDs = uniqueQueryIDs(req.Entities.IDs)
-	// Never let the primitive's empty entity filter broaden an empty authorized set.
+	req.Entities.IDs = uniqueStrings(req.Entities.IDs)
 
 	s := req.Store
 	if s == nil {
 		s = GetStore()
 	}
 	if s == nil {
-		return result, fmt.Errorf("metric store not enabled")
+		return res, fmt.Errorf("metric store not enabled")
 	}
-	names := make([]string, 0, len(req.Specs))
-	for _, spec := range req.Specs {
-		names = append(names, spec.Name)
+
+	names := make([]string, len(req.Specs))
+	for i, spec := range req.Specs {
+		names[i] = spec.Name
 	}
-	loadDefinitions := s.GetMetrics
-	if req.CompactDefinitions {
-		loadDefinitions = s.GetMetricsCompact
-	}
-	if !req.Entities.All && len(req.Entities.IDs) == 0 {
-		definitions, err := loadDefinitions(ctx, names)
-		if err != nil {
-			return result, err
+	loadDefs := func() (map[string]Definition, error) {
+		if req.CompactDefinitions {
+			return s.GetMetricsCompact(ctx, names)
 		}
-		result.Definitions = definitions
-		result.IsRaw = req.Source == SourceRaw || (req.Source == SourceAuto && (req.Mode == QueryPoints || UsesRawWindow(req.Start, req.End, now)))
-		if err := checkQueryDefinitions(names, definitions, req.AllowMissing); err != nil {
-			return result, err
-		}
-		return result, ctx.Err()
+		return s.GetMetrics(ctx, names)
 	}
-	if req.Mode == QueryLatestBefore {
-		definitions, err := loadDefinitions(ctx, names)
-		if err != nil {
-			return result, err
-		}
-		result.Definitions = definitions
-		if err := checkQueryDefinitions(names, definitions, req.AllowMissing); err != nil {
-			return result, err
+	checkDefs := func(defs map[string]Definition) error {
+		if req.AllowMissing {
+			return nil
 		}
 		for _, name := range names {
-			if _, ok := definitions[name]; !ok {
+			if _, ok := defs[name]; !ok {
+				return fmt.Errorf("%w: metric %q", ErrNotFound, name)
+			}
+		}
+		return nil
+	}
+
+	if !req.Entities.All && len(req.Entities.IDs) == 0 {
+		defs, err := loadDefs()
+		if err != nil {
+			return res, err
+		}
+		res.Definitions = defs
+		return res, checkDefs(defs)
+	}
+
+	res.IsRaw = req.Source == SourceRaw || (req.Source == SourceAuto && (req.Mode == QueryPoints || UsesRawWindow(req.Start, req.End, now)))
+
+	if req.Mode == QueryLatestBefore {
+		defs, err := loadDefs()
+		if err != nil {
+			return res, err
+		}
+		res.Definitions = defs
+		if err := checkDefs(defs); err != nil {
+			return res, err
+		}
+		for _, name := range names {
+			if _, ok := defs[name]; !ok {
 				continue
 			}
-			ids := req.Entities.IDs
-
-			for _, id := range ids {
+			for _, id := range req.Entities.IDs {
 				if err := ctx.Err(); err != nil {
-					return result, err
+					return res, err
 				}
-				point, found, err := s.LatestBefore(ctx, name, id, req.End)
+				pt, ok, err := s.LatestBefore(ctx, name, id, req.End)
 				if err != nil {
-					return result, err
+					return res, err
 				}
-				if found {
-					if result.Latest[name] == nil {
-						result.Latest[name] = map[string]metric.Point{}
+				if ok {
+					if res.Latest[name] == nil {
+						res.Latest[name] = map[string]Point{}
 					}
-					result.Latest[name][id] = point
+					res.Latest[name][id] = pt
 				}
 			}
 		}
-		return result, ctx.Err()
+		return res, ctx.Err()
 	}
-	result.IsRaw = req.Source == SourceRaw || (req.Source == SourceAuto && (req.Mode == QueryPoints || UsesRawWindow(req.Start, req.End, now)))
-	if result.IsRaw {
-		definitions, err := loadDefinitions(ctx, names)
+
+	wantFill := req.Fill.Gaps || req.Fill.PingNegativeAsNull
+	if res.IsRaw {
+		defs, err := loadDefs()
 		if err != nil {
-			return result, err
+			return res, err
 		}
-		result.Definitions = definitions
-		if err := checkQueryDefinitions(names, definitions, req.AllowMissing); err != nil {
-			return result, err
+		res.Definitions = defs
+		if err := checkDefs(defs); err != nil {
+			return res, err
 		}
 		known := make([]string, 0, len(names))
 		for _, name := range names {
-			if _, ok := definitions[name]; ok {
+			if _, ok := defs[name]; ok {
 				known = append(known, name)
-				result.Intervals[name] = 0
+				res.Intervals[name] = 0
 			}
 		}
 		if len(known) > 0 {
-			result.Raw, err = s.QueryBatch(ctx, metric.BatchQuery{MetricNames: known, EntityIDs: req.Entities.IDs, Start: req.Start, End: req.End, Tags: req.Tags, Order: req.Order, OmitTags: req.OmitTags, OmitLabels: req.OmitLabels, IncludeSeriesIdentity: req.Fill.Gaps || req.Fill.PingNegativeAsNull})
+			res.Raw, err = s.QueryBatch(ctx, BatchQuery{
+				MetricNames: known, EntityIDs: req.Entities.IDs, Start: req.Start, End: req.End,
+				Tags: req.Tags, Order: req.Order, OmitTags: req.OmitTags, OmitLabels: req.OmitLabels,
+				IncludeSeriesIdentity: wantFill,
+			})
 			if err != nil {
-				return result, err
+				return res, err
 			}
 		}
 	} else {
-		entityCount := len(req.Entities.IDs)
-		if needsTotalEntityCount(req) {
-			if req.Entities.All {
-				count, err := s.CountEntities(ctx, names)
-				if err != nil {
-					return result, err
-				}
-				entityCount = count
+		entityCount := max(1, len(req.Entities.IDs))
+		if req.Entities.All && needsTotalEntityCount(req) {
+			if c, err := s.CountEntities(ctx, names); err != nil {
+				return res, err
+			} else if c > 0 {
+				entityCount = c
 			}
-			// Explicit IDs are a conservative dictionary-count upper bound; never
-			// scan every metric/tier simply to plan a response budget.
 		}
-		if entityCount < 1 {
-			entityCount = 1
-		}
-		specs := make([]metric.BatchSeriesSpec, 0, len(req.Specs))
+		specs := make([]BatchSeriesSpec, 0, len(req.Specs))
 		for _, spec := range req.Specs {
 			interval := spec.Interval
 			if interval == 0 {
-				points := spec.MaxPoints
-				if points == 0 {
-					points = req.Budget.PerSeries
+				pts := spec.MaxPoints
+				if pts == 0 {
+					pts = req.Budget.PerSeries
 				}
-				if points == 0 {
-					points = 500
+				if pts == 0 {
+					pts = 500
 				}
-				if points == 500 && spec.MaxPoints == 0 && req.Budget.PerSeries == 0 && req.Budget.Total == -1 {
-					points = -1
+				if pts == 500 && spec.MaxPoints == 0 && req.Budget.PerSeries == 0 && req.Budget.Total == -1 {
+					pts = -1
 				}
 				interval = time.Second
-				if points != -1 {
+				if pts != -1 {
 					if req.Budget.Total > 0 {
-						budget := req.Budget.Total / entityCount
-						if budget < 1 {
-							budget = 1
-						}
-						if budget < points {
-							points = budget
-						}
+						pts = min(pts, max(1, req.Budget.Total/entityCount))
 					}
-					interval = DownsampleInterval(req.End.Sub(req.Start), points, req.Rounding == RoundCeil)
+					interval = DownsampleInterval(req.End.Sub(req.Start), pts, req.Rounding == RoundCeil)
 				}
-				interval = s.CompatibleSeriesInterval(req.Start, now, interval)
-				if interval <= 0 {
-					interval = time.Second
-				}
+				interval = max(time.Second, s.CompatibleSeriesInterval(req.Start, now, interval))
 			}
-			aggregations := spec.Aggregations
-			if len(aggregations) == 0 {
-				aggregations = []metric.Aggregation{metric.AggAvg}
+			aggs := spec.Aggregations
+			if len(aggs) == 0 {
+				aggs = []Aggregation{AggAvg}
 			}
-			specs = append(specs, metric.BatchSeriesSpec{MetricName: spec.Name, Aggregations: aggregations, Interval: interval, PreserveSeries: req.Grouping == GroupSeries, GroupByEntity: req.Grouping == GroupEntity})
-			result.Intervals[spec.Name] = interval
+			specs = append(specs, BatchSeriesSpec{
+				MetricName: spec.Name, Aggregations: aggs, Interval: interval,
+				PreserveSeries: req.Grouping == GroupSeries, GroupByEntity: req.Grouping == GroupEntity,
+			})
+			res.Intervals[spec.Name] = interval
 		}
-		batch, err := s.SeriesBatch(ctx, metric.BatchSeriesQuery{Specs: specs, EntityIDs: req.Entities.IDs, Start: req.Start, End: req.End, Tags: req.Tags, Order: req.Order, OmitTags: req.OmitTags, CompactDefinitions: req.CompactDefinitions, IncludeSeriesIdentity: req.Fill.Gaps || req.Fill.PingNegativeAsNull}, now)
+		batch, err := s.SeriesBatch(ctx, BatchSeriesQuery{
+			Specs: specs, EntityIDs: req.Entities.IDs, Start: req.Start, End: req.End,
+			Tags: req.Tags, Order: req.Order, OmitTags: req.OmitTags, CompactDefinitions: req.CompactDefinitions,
+			IncludeSeriesIdentity: wantFill,
+		}, now)
 		if err != nil {
-			return result, err
+			return res, err
 		}
-		result.Definitions, result.Values = batch.Definitions, batch.Values
-		// SeriesBatch already loads metadata. Validate its result rather than issue a
-		// second metadata query; unknown metrics otherwise look like empty series.
-		if err := checkQueryDefinitions(names, batch.Definitions, req.AllowMissing); err != nil {
-			return result, err
+		res.Definitions, res.Values = batch.Definitions, batch.Values
+		if err := checkDefs(batch.Definitions); err != nil {
+			return res, err
 		}
 		for _, name := range names {
 			if _, ok := batch.Definitions[name]; !ok {
-				delete(result.Intervals, name)
-				delete(result.Values, name)
+				delete(res.Intervals, name)
+				delete(res.Values, name)
 			}
 		}
 	}
-	if req.Fill.Gaps || req.Fill.PingNegativeAsNull {
-		filled, err := buildQuerySeriesOwned(ctx, req, result, req.Projection == ProjectionChart)
+
+	if wantFill {
+		filled, err := buildQuerySeries(ctx, req, res, req.Projection == ProjectionChart)
 		if err != nil {
-			return result, err
+			return res, err
 		}
-		result.Filled = filled
+		res.Filled = filled
 		if req.Projection == ProjectionChart {
-			result.Raw, result.Values = nil, nil
+			res.Raw, res.Values = nil, nil
 		}
 	}
-	return result, ctx.Err()
+	return res, ctx.Err()
 }
 
-// needsTotalEntityCount excludes explicit intervals and unlimited specs: neither
-// consumes the total adaptive budget. Keep its precedence aligned with planning.
 func needsTotalEntityCount(req MetricsQuery) bool {
 	if req.Budget.Total <= 0 {
 		return false
@@ -361,11 +343,11 @@ func needsTotalEntityCount(req MetricsQuery) bool {
 		if spec.Interval != 0 {
 			continue
 		}
-		points := spec.MaxPoints
-		if points == 0 {
-			points = req.Budget.PerSeries
+		pts := spec.MaxPoints
+		if pts == 0 {
+			pts = req.Budget.PerSeries
 		}
-		if points != -1 {
+		if pts != -1 {
 			return true
 		}
 	}
@@ -373,86 +355,62 @@ func needsTotalEntityCount(req MetricsQuery) bool {
 }
 
 func validateMetricsQuery(req MetricsQuery) error {
-	invalid := func(message string) error { return fmt.Errorf("%w: %s", metric.ErrInvalidArgument, message) }
+	inv := func(msg string) error { return fmt.Errorf("%w: %s", ErrInvalidArgument, msg) }
 	if req.OmitTags && (req.Fill.Gaps || req.Fill.PingNegativeAsNull) {
-		return invalid("omitting tags with filled output is unsupported: series identity must be preserved")
+		return inv("omitting tags with filled output is unsupported")
 	}
 	if req.Mode == QueryLatestBefore && (req.OmitTags || req.OmitLabels) {
-		return invalid("latest-before output omissions are unsupported")
+		return inv("latest-before output omissions are unsupported")
 	}
-	switch req.Mode {
-	case QueryPoints, QuerySeries, QueryLatestBefore:
-	default:
-		return invalid("unsupported query mode")
+	if req.Mode != QueryPoints && req.Mode != QuerySeries && req.Mode != QueryLatestBefore {
+		return inv("unsupported query mode")
 	}
-	switch req.Source {
-	case SourceAuto, SourceRaw, SourceRollup:
-	default:
-		return invalid("unsupported query source")
+	if req.Source != SourceAuto && req.Source != SourceRaw && req.Source != SourceRollup {
+		return inv("unsupported query source")
 	}
-	switch req.Grouping {
-	case GroupMerged, GroupEntity, GroupSeries:
-	default:
-		return invalid("unsupported query grouping")
+	if req.Grouping != GroupMerged && req.Grouping != GroupEntity && req.Grouping != GroupSeries {
+		return inv("unsupported query grouping")
 	}
-	switch req.Projection {
-	case "", ProjectionFull:
-	case ProjectionChart:
-		if req.Mode == QueryLatestBefore || (!req.Fill.Gaps && !req.Fill.PingNegativeAsNull) {
-			return invalid("chart projection requires fill and does not support latest-before")
-		}
-	default:
-		return invalid("unsupported query projection")
+	if req.Projection != "" && req.Projection != ProjectionFull && req.Projection != ProjectionChart {
+		return inv("unsupported query projection")
 	}
-	switch req.Rounding {
-	case RoundFloor, RoundCeil:
-	default:
-		return invalid("unsupported interval rounding")
+	if req.Projection == ProjectionChart && (req.Mode == QueryLatestBefore || (!req.Fill.Gaps && !req.Fill.PingNegativeAsNull)) {
+		return inv("chart projection requires fill and does not support latest-before")
 	}
-	if req.Order != metric.OrderAsc && req.Order != metric.OrderDesc {
-		return invalid("unsupported query order")
+	if req.Rounding != RoundFloor && req.Rounding != RoundCeil {
+		return inv("unsupported interval rounding")
+	}
+	if req.Order != OrderAsc && req.Order != OrderDesc {
+		return inv("unsupported query order")
 	}
 	if req.Entities.All && len(req.Entities.IDs) > 0 {
-		return invalid("all entities and explicit IDs are mutually exclusive")
+		return inv("all entities and explicit IDs are mutually exclusive")
 	}
 	for _, id := range req.Entities.IDs {
 		if strings.TrimSpace(id) == "" {
-			return invalid("entity ID cannot be empty")
+			return inv("entity ID cannot be empty")
 		}
 	}
-	if req.End.IsZero() {
-		return invalid("end time is required")
+	if req.End.IsZero() || (req.Mode != QueryLatestBefore && (req.Start.IsZero() || req.End.Before(req.Start))) {
+		return inv("valid start and end times are required")
 	}
-	if req.Mode != QueryLatestBefore && (req.Start.IsZero() || req.End.Before(req.Start)) {
-		return invalid("valid start and end times are required")
-	}
-	if req.Mode == QueryLatestBefore && (len(req.Tags) > 0 || req.Source != SourceAuto) {
-		return invalid("latest-before requires auto source and does not support tag filters")
+	if req.Mode == QueryLatestBefore && (len(req.Tags) > 0 || req.Source != SourceAuto || req.Entities.All) {
+		return inv("latest-before requires auto source, explicit entity IDs, and no tag filters")
 	}
 	if req.Mode == QueryPoints && req.Source == SourceRollup {
-		return invalid("points mode requires raw or auto source")
+		return inv("points mode requires raw or auto source")
 	}
-	if req.Mode == QueryLatestBefore && req.Entities.All {
-		return invalid("latest-before requires explicit entity IDs")
-	}
-	if req.Budget.Total < -1 || req.Budget.PerSeries < -1 {
-		return invalid("invalid point budget")
-	}
-	if len(req.Specs) == 0 {
-		return invalid("at least one metric specification is required")
+	if req.Budget.Total < -1 || req.Budget.PerSeries < -1 || len(req.Specs) == 0 {
+		return inv("invalid budget or empty specs")
 	}
 	seen := map[string]bool{}
 	for _, spec := range req.Specs {
-		if strings.TrimSpace(spec.Name) == "" || seen[spec.Name] {
-			return invalid("metric names must be nonempty and unique")
+		if strings.TrimSpace(spec.Name) == "" || seen[spec.Name] || spec.Interval < 0 || spec.MaxPoints < -1 {
+			return inv("invalid metric spec")
 		}
 		seen[spec.Name] = true
-		if spec.Interval < 0 || spec.MaxPoints < -1 {
-			return invalid("invalid metric interval or point budget")
-		}
 		for _, agg := range spec.Aggregations {
-			// Reuse primitive aggregation validation even when the selected source is raw.
-			if err := (metric.AggregateQuery{Query: metric.Query{MetricName: spec.Name, Start: req.End, End: req.End}, Aggregation: agg, Interval: time.Second}).Validate(); err != nil {
+			if err := validateAggregation(agg); err != nil {
 				return err
 			}
 		}
@@ -460,50 +418,26 @@ func validateMetricsQuery(req MetricsQuery) error {
 	return nil
 }
 
-// UsesRawWindow selects the public adaptive raw window; its end boundary is strict.
-func UsesRawWindow(start, end, now time.Time) bool {
-	return end.Sub(start) <= 10*time.Minute && end.After(now.Add(-10*time.Minute))
-}
-
-func uniqueQueryIDs(ids []string) []string {
+func uniqueStrings(ids []string) []string {
 	out := make([]string, 0, len(ids))
-	seen := map[string]bool{}
+	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		if !seen[id] {
-			out = append(out, id)
 			seen[id] = true
+			out = append(out, id)
 		}
 	}
 	return out
 }
-func checkQueryDefinitions(names []string, definitions map[string]metric.Definition, allowMissing bool) error {
-	if !allowMissing {
-		for _, name := range names {
-			if _, ok := definitions[name]; !ok {
-				return fmt.Errorf("%w: metric %q", metric.ErrNotFound, name)
-			}
-		}
+
+func querySeriesKey(entity string, tags map[string]string, id *SeriesIdentity) string {
+	if k := id.Key(); k != "" {
+		return k
 	}
-	return nil
+	return NewSeriesIdentity(entity, tags).Key()
 }
 
-// querySeriesKey consumes storage's immutable, collision-free output identity.
-// Manually constructed points (and low-level queries without the opt-in) retain
-// the old canonical fallback. Neither grouping nor ordering uses a hash.
-func querySeriesKey(entity string, tags map[string]string, identity *metric.SeriesIdentity) string {
-	if key := identity.Key(); key != "" {
-		return key
-	}
-	return metric.NewSeriesIdentity(entity, tags).Key()
-}
-
-func buildQuerySeries(ctx context.Context, req MetricsQuery, result MetricsResult) ([]MetricSeries, error) {
-	return buildQuerySeriesOwned(ctx, req, result, false)
-}
-
-// detach is only valid for QueryMetrics-owned source maps. Release each source
-// array after conversion, before allocating gaps or processing the next metric.
-func buildQuerySeriesOwned(ctx context.Context, req MetricsQuery, result MetricsResult, detach bool) ([]MetricSeries, error) {
+func buildQuerySeries(ctx context.Context, req MetricsQuery, result MetricsResult, detach bool) ([]MetricSeries, error) {
 	out := []MetricSeries{}
 	for _, spec := range req.Specs {
 		if err := ctx.Err(); err != nil {
@@ -512,75 +446,56 @@ func buildQuerySeriesOwned(ctx context.Context, req MetricsQuery, result Metrics
 		if _, ok := result.Definitions[spec.Name]; !ok {
 			continue
 		}
-		aggregations := spec.Aggregations
+		aggs := spec.Aggregations
 		if result.IsRaw {
-			aggregations = []metric.Aggregation{""}
-		} else if len(aggregations) == 0 {
-			aggregations = []metric.Aggregation{metric.AggAvg}
+			aggs = []Aggregation{""}
+		} else if len(aggs) == 0 {
+			aggs = []Aggregation{AggAvg}
 		}
-		for aggIndex, agg := range aggregations {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
+		for aggIdx, agg := range aggs {
 			var seenEntities map[string]bool
 			if len(req.Entities.IDs) > 0 && (result.IsRaw || req.Grouping != GroupMerged) {
 				seenEntities = make(map[string]bool, len(req.Entities.IDs))
 			}
 			groups := map[string]*MetricSeries{}
-			add := func(entity string, tags map[string]string, identity *metric.SeriesIdentity, value MetricValue) {
-				// Exact samples always preserve identity; aggregate identity is determined by
-				// the requested primitive grouping and must not be collapsed again here.
-				key := querySeriesKey(entity, tags, identity)
-				series := groups[key]
-				if series == nil {
-					series = &MetricSeries{MetricName: spec.Name, EntityID: entity, Aggregation: agg, Tags: tags, Interval: result.Intervals[spec.Name]}
-					groups[key] = series
+			add := func(entity string, tags map[string]string, id *SeriesIdentity, mv MetricValue) {
+				key := querySeriesKey(entity, tags, id)
+				ser := groups[key]
+				if ser == nil {
+					ser = &MetricSeries{MetricName: spec.Name, EntityID: entity, Aggregation: agg, Tags: tags, Interval: result.Intervals[spec.Name]}
+					groups[key] = ser
 					if seenEntities != nil {
 						seenEntities[entity] = true
 					}
 				}
-				if req.Fill.PingNegativeAsNull && (spec.Name == MetricPingLatency || spec.Name == MetricPingLoss) && value.Value != nil && *value.Value == -1 {
-					value.Value = nil
+				if req.Fill.PingNegativeAsNull && (spec.Name == MetricPingLatency || spec.Name == MetricPingLoss) && mv.Value != nil && *mv.Value == -1 {
+					mv.Value = nil
 				}
-				series.Points = append(series.Points, value)
+				ser.Points = append(ser.Points, mv)
 			}
 			if result.IsRaw {
-				for i, p := range result.Raw[spec.Name] {
-					if i%256 == 0 {
-						if err := ctx.Err(); err != nil {
-							return nil, err
-						}
-					}
+				for _, p := range result.Raw[spec.Name] {
 					v := p.Value
 					add(p.EntityID, p.Tags, p.SeriesIdentity, MetricValue{Time: p.Timestamp, Value: &v, Count: 1, Tags: p.Tags, Labels: p.Labels})
 				}
+				if detach {
+					delete(result.Raw, spec.Name)
+				}
 			} else {
-				for i, p := range result.Values[spec.Name][agg] {
-					if i%256 == 0 {
-						if err := ctx.Err(); err != nil {
-							return nil, err
-						}
-					}
+				for _, p := range result.Values[spec.Name][agg] {
 					v := p.Value
 					add(p.EntityID, p.Tags, p.SeriesIdentity, MetricValue{Time: p.Bucket, Value: &v, Count: p.Count, Tags: p.Tags})
 				}
-			}
-			if detach {
-				if result.IsRaw {
-					delete(result.Raw, spec.Name)
-				} else {
-					// Duplicate aggregation specs historically produce duplicate series.
-					needed := false
-					for _, next := range aggregations[aggIndex+1:] {
-						needed = needed || next == agg
+				if detach {
+					keep := false
+					for _, next := range aggs[aggIdx+1:] {
+						keep = keep || next == agg
 					}
-					if !needed {
+					if !keep {
 						delete(result.Values[spec.Name], agg)
 					}
 				}
 			}
-			// Seed missing entities directly; do not scan all groups for each ID or
-			// allocate a placeholder point only to discard it.
 			seed := func(id string) {
 				groups[querySeriesKey(id, req.Tags, nil)] = &MetricSeries{MetricName: spec.Name, EntityID: id, Aggregation: agg, Tags: req.Tags, Interval: result.Intervals[spec.Name]}
 				if seenEntities != nil {
@@ -588,12 +503,7 @@ func buildQuerySeriesOwned(ctx context.Context, req MetricsQuery, result Metrics
 				}
 			}
 			if result.IsRaw || req.Grouping != GroupMerged {
-				for i, id := range req.Entities.IDs {
-					if i%256 == 0 {
-						if err := ctx.Err(); err != nil {
-							return nil, err
-						}
-					}
+				for _, id := range req.Entities.IDs {
 					if !seenEntities[id] {
 						seed(id)
 					}
@@ -608,159 +518,327 @@ func buildQuerySeriesOwned(ctx context.Context, req MetricsQuery, result Metrics
 					seed(id)
 				}
 			}
-
 			keys := make([]string, 0, len(groups))
-			for key := range groups {
-				if len(keys)%256 == 0 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
-					}
-				}
-				keys = append(keys, key)
-			}
-			if err := ctx.Err(); err != nil {
-				return nil, err
+			for k := range groups {
+				keys = append(keys, k)
 			}
 			sort.Strings(keys)
-			for _, key := range keys {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				series := *groups[key]
-				sort.SliceStable(series.Points, func(i, j int) bool { return series.Points[i].Time.Before(series.Points[j].Time) })
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
+			for _, k := range keys {
+				ser := *groups[k]
+				sort.SliceStable(ser.Points, func(i, j int) bool { return ser.Points[i].Time.Before(ser.Points[j].Time) })
 				if req.Fill.Gaps {
-					var err error
-					series, err = fillMetricSeriesOwned(ctx, series, req.Start, req.End)
-					if err != nil {
-						return nil, err
+					ser = fillMetricSeriesOwned(ser, req.Start, req.End)
+				}
+				if req.Order == OrderDesc {
+					for i, j := 0, len(ser.Points)-1; i < j; i, j = i+1, j-1 {
+						ser.Points[i], ser.Points[j] = ser.Points[j], ser.Points[i]
 					}
 				}
-				if req.Order == metric.OrderDesc {
-					for i, j := 0, len(series.Points)-1; i < j; i, j = i+1, j-1 {
-						if i%256 == 0 {
-							if err := ctx.Err(); err != nil {
-								return nil, err
-							}
-						}
-						series.Points[i], series.Points[j] = series.Points[j], series.Points[i]
-					}
-				}
-				out = append(out, series)
+				out = append(out, ser)
 			}
 		}
 	}
 	return out, ctx.Err()
 }
 
-// FillMetricSeries matches the public chart's adaptive lower-quartile gap policy.
 func FillMetricSeries(series MetricSeries, start, end time.Time) MetricSeries {
-	filled, _ := fillMetricSeries(context.Background(), series, start, end)
-	return filled
-}
-
-func fillMetricSeries(ctx context.Context, series MetricSeries, start, end time.Time) (MetricSeries, error) {
-	if err := ctx.Err(); err != nil {
-		return series, err
-	}
-	// Public callers retain ownership, including spare capacity. Never write there.
 	series.Points = append([]MetricValue(nil), series.Points...)
-	return fillMetricSeriesOwned(ctx, series, start, end)
+	return fillMetricSeriesOwned(series, start, end)
 }
 
-// fillMetricSeriesOwned inserts gaps backwards into exclusively owned storage.
-// Dense series reuse their point array; sparse series grow only when capacity
-// cannot accommodate the exact number of gaps, rather than always copying into
-// a second full point array. The public wrapper above remains non-mutating.
-func fillMetricSeriesOwned(ctx context.Context, series MetricSeries, start, end time.Time) (MetricSeries, error) {
-	if err := ctx.Err(); err != nil {
-		return series, err
-	}
+func fillMetricSeriesOwned(series MetricSeries, start, end time.Time) MetricSeries {
 	deltas := make([]time.Duration, 0, len(series.Points))
 	for i := 1; i < len(series.Points); i++ {
-		if i%256 == 0 {
-			if err := ctx.Err(); err != nil {
-				return series, err
-			}
-		}
 		if d := series.Points[i].Time.Sub(series.Points[i-1].Time); d > 0 {
 			deltas = append(deltas, d)
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return series, err
-	}
 	expected := series.Interval
 	if len(deltas) >= 2 {
 		sort.Slice(deltas, func(i, j int) bool { return deltas[i] < deltas[j] })
-		if observed := deltas[(len(deltas)-1)/4]; observed > expected {
-			expected = observed
+		if obs := deltas[(len(deltas)-1)/4]; obs > expected {
+			expected = obs
 		}
-	}
-	if err := ctx.Err(); err != nil {
-		return series, err
 	}
 	if expected > 0 {
 		series.Interval = expected
 	}
-	null := func(at time.Time) MetricValue { return MetricValue{Time: at.UTC(), Tags: series.Tags} }
+	nullPt := func(at time.Time) MetricValue { return MetricValue{Time: at.UTC(), Tags: series.Tags} }
 	n := len(series.Points)
 	if n == 0 {
-		series.Points = append(series.Points, null(start), null(end))
-		return series, ctx.Err()
+		series.Points = append(series.Points, nullPt(start), nullPt(end))
+		return series
 	}
 	leading := start.Before(series.Points[0].Time)
-	gap := func(i int) bool {
-		return i > 0 && expected > 0 && series.Points[i-1].Value != nil && series.Points[i].Value != nil && series.Points[i].Time.Sub(series.Points[i-1].Time) > expected+expected/2
+	isGap := func(i int) bool {
+		return i > 0 && expected > 0 && series.Points[i-1].Value != nil && series.Points[i].Value != nil &&
+			series.Points[i].Time.Sub(series.Points[i-1].Time) > expected+expected/2
 	}
 	extra := 0
 	if leading {
 		extra++
 	}
 	for i := 1; i < n; i++ {
-		if i%256 == 0 {
-			if err := ctx.Err(); err != nil {
-				return series, err
-			}
-		}
-		if gap(i) {
+		if isGap(i) {
 			extra++
 		}
 	}
 	if extra == 0 {
-		return series, ctx.Err()
+		return series
 	}
 	if cap(series.Points) < n+extra {
-		points := make([]MetricValue, n+extra)
-		copy(points, series.Points)
-		series.Points = points
+		pts := make([]MetricValue, n+extra)
+		copy(pts, series.Points)
+		series.Points = pts
 	} else {
 		series.Points = series.Points[:n+extra]
 	}
-	write := n + extra - 1
+	w := n + extra - 1
 	for i := n - 1; i >= 0; i-- {
-		if i%256 == 0 {
-			if err := ctx.Err(); err != nil {
-				return series, err
-			}
-		}
-		// Decide before moving: write may equal i, but never precedes it.
-		insert := gap(i)
+		insert := isGap(i)
 		var at time.Time
 		if insert {
 			at = series.Points[i-1].Time.Add(expected)
 		}
-		series.Points[write] = series.Points[i]
-		write--
+		series.Points[w] = series.Points[i]
+		w--
 		if insert {
-			series.Points[write] = null(at)
-			write--
+			series.Points[w] = nullPt(at)
+			w--
 		}
 	}
 	if leading {
-		series.Points[0] = null(start)
+		series.Points[0] = nullPt(start)
 	}
-	return series, ctx.Err()
+	return series
+}
+
+// --- Legacy record reconstruction queries ---
+
+type RecordQueryOptions struct {
+	MetricNames []string
+	MaxPoints   int
+}
+
+func QueryRecords(ctx context.Context, uuid string, start, end time.Time, opts ...RecordQueryOptions) ([]models.Record, error) {
+	if uuid == "" {
+		return GetRecordsByTime(ctx, start, end, opts...)
+	}
+	return GetRecordsByClientAndTime(ctx, uuid, start, end, opts...)
+}
+
+func GetRecordsByClientAndTime(ctx context.Context, clientUUID string, start, end time.Time, opts ...RecordQueryOptions) ([]models.Record, error) {
+	return queryLegacyRecords(ctx, clientUUID, start, end, false, opts...)
+}
+
+func GetRecordsByTime(ctx context.Context, start, end time.Time, opts ...RecordQueryOptions) ([]models.Record, error) {
+	return queryLegacyRecords(ctx, "", start, end, true, opts...)
+}
+
+func queryLegacyRecords(ctx context.Context, clientUUID string, start, end time.Time, allEntities bool, opts ...RecordQueryOptions) ([]models.Record, error) {
+	s := GetStore()
+	if s == nil {
+		return nil, fmt.Errorf("metric store not enabled")
+	}
+	var opt RecordQueryOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	names := opt.MetricNames
+	if len(names) == 0 {
+		names = loadRecordMetricNames
+	}
+	specs := make([]MetricSpec, len(names))
+	for i, name := range names {
+		specs[i] = MetricSpec{Name: name, Aggregations: []Aggregation{recordMetricAgg(name)}}
+	}
+	entities, grouping := EntityScope{All: allEntities}, GroupMerged
+	if allEntities {
+		grouping = GroupEntity
+	} else {
+		entities.IDs = []string{clientUUID}
+	}
+	rounding := RoundFloor
+	if opt.MaxPoints > 0 {
+		rounding = RoundCeil
+	}
+	loaded, err := QueryMetrics(ctx, MetricsQuery{
+		Store: s, Mode: QuerySeries, Source: SourceRollup,
+		OmitTags: true, OmitLabels: true, CompactDefinitions: true,
+		Entities: entities, Specs: specs, Start: start, End: end,
+		Order: OrderAsc, Grouping: grouping,
+		Budget:   PointBudget{PerSeries: 500, Total: opt.MaxPoints},
+		Rounding: rounding, AllowMissing: true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to query metrics: %w", err)
+	}
+	type recKey struct {
+		client string
+		ts     int64
+	}
+	capacity := 0
+	for name, aggs := range loaded.Values {
+		capacity = max(capacity, len(aggs[recordMetricAgg(name)]))
+	}
+	recs := make([]models.Record, 0, capacity)
+	idxMap := make(map[recKey]int, capacity)
+	for name, aggs := range loaded.Values {
+		for _, pt := range aggs[recordMetricAgg(name)] {
+			eid := pt.EntityID
+			if eid == "" {
+				eid = clientUUID
+			}
+			k := recKey{eid, pt.Bucket.Unix()}
+			idx, ok := idxMap[k]
+			if !ok {
+				idx = len(recs)
+				idxMap[k] = idx
+				recs = append(recs, models.Record{Client: eid, Time: pt.Bucket.UTC()})
+			}
+			applyRecordMetricValue(&recs[idx], name, pt.Value)
+		}
+	}
+	sort.Slice(recs, func(i, j int) bool {
+		if recs[i].Client != recs[j].Client {
+			return recs[i].Client < recs[j].Client
+		}
+		return recs[i].Time.Before(recs[j].Time)
+	})
+	return recs, nil
+}
+
+func recordMetricAgg(name string) Aggregation {
+	switch name {
+	case MetricTrafficUp, MetricTrafficDown:
+		return AggSum
+	case MetricNetTotalUp, MetricNetTotalDown:
+		return AggLast
+	default:
+		return AggAvg
+	}
+}
+
+func applyRecordMetricValue(rec *models.Record, name string, v float64) {
+	switch name {
+	case MetricCPU:
+		rec.Cpu = float32(v)
+	case MetricGPU:
+		rec.Gpu = float32(v)
+	case MetricRAM:
+		rec.Ram = int64(v)
+	case MetricSwap:
+		rec.Swap = int64(v)
+	case MetricLoad:
+		rec.Load = float32(v)
+	case MetricDisk:
+		rec.Disk = int64(v)
+	case MetricNetIn:
+		rec.NetIn = int64(v)
+	case MetricNetOut:
+		rec.NetOut = int64(v)
+	case MetricNetTotalUp:
+		rec.NetTotalUp = int64(v)
+	case MetricNetTotalDown:
+		rec.NetTotalDown = int64(v)
+	case MetricTrafficUp:
+		rec.TrafficUp = int64(v)
+	case MetricTrafficDown:
+		rec.TrafficDown = int64(v)
+	case MetricProcess:
+		rec.Process = int(v)
+	case MetricConnections:
+		rec.Connections = int(v)
+	case MetricConnectionsUDP:
+		rec.ConnectionsUdp = int(v)
+	}
+}
+
+func GetGPURecordsByClientAndTime(ctx context.Context, clientUUID string, start, end time.Time) ([]models.GPURecord, error) {
+	s := GetStore()
+	if s == nil {
+		return nil, fmt.Errorf("metric store not enabled")
+	}
+	specs := make([]MetricSpec, len(gpuDeviceRecordMetricNames))
+	for i, name := range gpuDeviceRecordMetricNames {
+		specs[i] = MetricSpec{Name: name}
+	}
+	loaded, err := QueryMetrics(ctx, MetricsQuery{
+		Store: s, Mode: QueryPoints, Source: SourceRaw,
+		OmitLabels: true, CompactDefinitions: true,
+		Entities: EntityScope{IDs: []string{clientUUID}}, Specs: specs,
+		Start: start, End: end, Order: OrderAsc, AllowMissing: true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to query GPU metrics: %w", err)
+	}
+	type gpuKey struct {
+		deviceIndex int
+		ts          int64
+	}
+	recMap := make(map[gpuKey]*models.GPURecord)
+	for _, name := range gpuDeviceRecordMetricNames {
+		for _, p := range loaded.Raw[name] {
+			var devIdx int
+			if idx, ok := p.Tags["device_index"]; ok {
+				fmt.Sscanf(idx, "%d", &devIdx)
+			}
+			k := gpuKey{devIdx, p.Timestamp.Unix()}
+			rec := recMap[k]
+			if rec == nil {
+				rec = &models.GPURecord{Client: clientUUID, Time: p.Timestamp.UTC(), DeviceIndex: devIdx, DeviceName: p.Tags["device_name"]}
+				recMap[k] = rec
+			}
+			switch name {
+			case MetricGPUDeviceUsage:
+				rec.Utilization = float32(p.Value)
+			case MetricGPUMem:
+				rec.MemUsed = int64(p.Value)
+			case MetricGPUMemTotal:
+				rec.MemTotal = int64(p.Value)
+			case MetricGPUTemp:
+				rec.Temperature = p.Value
+			}
+		}
+	}
+	out := make([]models.GPURecord, 0, len(recMap))
+	for _, rec := range recMap {
+		out = append(out, *rec)
+	}
+	return out, nil
+}
+
+func GetPingRecords(ctx context.Context, clientUUID string, taskID int, start, end time.Time) ([]models.PingRecord, error) {
+	s := GetStore()
+	if s == nil {
+		return nil, fmt.Errorf("metric store not enabled")
+	}
+	q := MetricsQuery{
+		Store: s, Mode: QuerySeries, Source: SourceRollup, CompactDefinitions: true,
+		Entities: EntityScope{All: clientUUID == ""},
+		Specs:    []MetricSpec{{Name: MetricPingLatency, Aggregations: []Aggregation{AggLast}}},
+		Start:    start, End: end, Order: OrderAsc, Grouping: GroupSeries,
+		Budget: PointBudget{PerSeries: 4000}, Rounding: RoundFloor, AllowMissing: true,
+	}
+	if clientUUID != "" {
+		q.Entities.IDs = []string{clientUUID}
+	}
+	if taskID >= 0 {
+		q.Tags = map[string]string{"task_id": fmt.Sprintf("%d", taskID)}
+	}
+	loaded, err := QueryMetrics(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	pts := loaded.Values[MetricPingLatency][AggLast]
+	out := make([]models.PingRecord, 0, len(pts))
+	for _, p := range pts {
+		var tid uint64
+		if raw, ok := p.Tags["task_id"]; ok {
+			fmt.Sscanf(raw, "%d", &tid)
+		}
+		out = append(out, models.PingRecord{Client: p.EntityID, TaskId: uint(tid), Time: p.Bucket.UTC(), Value: int(p.Value)})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Time.After(out[j].Time) })
+	return out, nil
 }

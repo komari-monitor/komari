@@ -10,7 +10,6 @@ import (
 	"github.com/komari-monitor/komari/database/clients"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
-	"github.com/komari-monitor/komari/database/records"
 	"github.com/komari-monitor/komari/database/tasks"
 	"github.com/komari-monitor/komari/internal/metricstore"
 	"github.com/komari-monitor/komari/pkg/rpc"
@@ -171,8 +170,8 @@ func publicGetRecordsByUUID(ctx context.Context, req *rpc.JsonRpcRequest) (any, 
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid load_type parameter", nil)
 	}
 	now := time.Now().UTC()
-	clientRecords, err := records.QueryRecords(ctx, params.UUID, now.Add(-time.Duration(hoursInt)*time.Hour), now, records.RecordQueryOptions{
-		MetricNames: records.LoadTypeMetricNames(params.LoadType),
+	clientRecords, err := metricstore.QueryRecords(ctx, params.UUID, now.Add(-time.Duration(hoursInt)*time.Hour), now, metricstore.RecordQueryOptions{
+		MetricNames: metricstore.LoadTypeMetricNames(params.LoadType),
 	})
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch records: "+err.Error(), nil)
@@ -190,7 +189,7 @@ func publicGetRecordsByUUID(ctx context.Context, req *rpc.JsonRpcRequest) (any, 
 		}
 	}
 	if params.LoadType == "" || params.LoadType == "all" || params.LoadType == "gpu" {
-		gpuRecords, err := records.QueryGPURecords(ctx, params.UUID, now.Add(-time.Duration(hoursInt)*time.Hour), now)
+		gpuRecords, err := metricstore.GetGPURecordsByClientAndTime(ctx, params.UUID, now.Add(-time.Duration(hoursInt)*time.Hour), now)
 		if err != nil {
 			return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch GPU records: "+err.Error(), nil)
 		}
@@ -253,7 +252,7 @@ func filterPublicRecordsByLoadType(recs []models.Record, loadType string) []map[
 	out := make([]map[string]any, 0, len(recs))
 	for _, r := range recs {
 		record := map[string]any{"client": r.Client, "time": r.Time}
-		p := records.ProjectLoad(r, loadType)
+		p := metricstore.ProjectLoad(r, loadType)
 		switch loadType {
 		case "cpu":
 			record["cpu"] = *p.Cpu

@@ -14,7 +14,6 @@ import (
 	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
-	"github.com/komari-monitor/komari/database/records"
 	"github.com/komari-monitor/komari/database/tasks"
 	"github.com/komari-monitor/komari/internal/config"
 	"github.com/komari-monitor/komari/internal/lifecycle"
@@ -406,8 +405,7 @@ func toInt(v any, fallback int) int {
 }
 
 func adminClearAllRecords(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
-
-	records.DeleteAll()
+	metricstore.DeleteAllRecords(ctx)
 	tasks.DeleteAllPingRecords()
 	actor, ip := auditActor(ctx)
 	auditlog.Log(ip, actor, "Clear all load and ping records (all clients)", "warn")

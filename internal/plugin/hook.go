@@ -130,14 +130,14 @@ func (h *hookEntry) matches(r *http.Request) bool {
 	return h.matcher == nil || h.matcher.matches(r)
 }
 
-// filterHooks returns the hooks matching the request without mutating hooks.
-func filterHooks(hooks []*hookEntry, r *http.Request) []*hookEntry {
+// filterHookEntries returns entries matching pred without mutating hooks.
+func filterHookEntries(hooks []*hookEntry, match func(*hookEntry) bool) []*hookEntry {
 	if len(hooks) == 0 {
 		return nil
 	}
 	allMatch := true
 	for _, hook := range hooks {
-		if !hook.matches(r) {
+		if !match(hook) {
 			allMatch = false
 			break
 		}
@@ -147,11 +147,16 @@ func filterHooks(hooks []*hookEntry, r *http.Request) []*hookEntry {
 	}
 	kept := make([]*hookEntry, 0, len(hooks))
 	for _, hook := range hooks {
-		if hook.matches(r) {
+		if match(hook) {
 			kept = append(kept, hook)
 		}
 	}
 	return kept
+}
+
+// filterHooks returns the hooks matching the request without mutating hooks.
+func filterHooks(hooks []*hookEntry, r *http.Request) []*hookEntry {
+	return filterHookEntries(hooks, func(h *hookEntry) bool { return h.matches(r) })
 }
 
 // maxHookBodyLimit returns the body read limit for the request hooks that
@@ -209,14 +214,14 @@ func (m *Manager) wrapHandler(next http.Handler) http.Handler {
 			next.ServeHTTP(w, req)
 			return
 		}
-		bw := newBufferedResponseWriter(w)
+		bw := newResponseBuffer(w, maxHookBufferBytes, false)
 		next.ServeHTTP(bw, req)
 		for _, hook := range respHooks {
 			if err := m.runResponseHook(req, bw, hook); err != nil {
 				m.logHookError(hook, err)
 			}
 		}
-		bw.flushTo(w)
+		bw.flush(nil)
 	})
 }
 
@@ -269,7 +274,7 @@ func (m *Manager) runRequestHook(r *http.Request, body []byte, h *hookEntry) ([]
 
 // runResponseHook runs one response hook on its plugin event loop and applies
 // the JS-side modifications to the captured response.
-func (m *Manager) runResponseHook(r *http.Request, bw *bufferedResponseWriter, h *hookEntry) error {
+func (m *Manager) runResponseHook(r *http.Request, bw *responseBuffer, h *hookEntry) error {
 	var hookErr error
 	queued, timedOut := runHookTurn(h.host, "plugin response hook "+h.short, func(vm *moejs.Runtime) {
 		resObj := hookResponseObject(vm, bw)
@@ -328,10 +333,12 @@ func runHookTurnTimeout(host *jsruntime.Host, name string, timeout time.Duration
 	}) {
 		return false, false
 	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case <-done:
 		return true, false
-	case <-time.After(timeout):
+	case <-timer.C:
 		return true, true
 	}
 }
@@ -358,7 +365,7 @@ func hookRequestObject(vm *moejs.Runtime, r *http.Request, body []byte) *engine.
 
 // hookResponseObject builds the mutable JS response object from the captured
 // response.
-func hookResponseObject(vm *moejs.Runtime, bw *bufferedResponseWriter) *engine.Object {
+func hookResponseObject(vm *moejs.Runtime, bw *responseBuffer) *engine.Object {
 	res := vm.Realm().NewObject()
 	_ = native.Set(vm, res, "statusCode", bw.status())
 	_ = native.Set(vm, res, "statusMessage", "")
@@ -421,42 +428,42 @@ func isUpgradeRequest(r *http.Request) bool {
 	return false
 }
 
-// bufferedResponseWriter captures status/headers/body so response hooks can
-// modify them before the real writer receives the final bytes.
+// responseBuffer captures status/headers/body so response hooks or HTML
+// injection can modify them before forwarding to the real ResponseWriter.
 //
-// Streaming responses (SSE / MJPEG / chunked feeds) must not be buffered:
-// their handlers never return, so buffering would hold the client empty
-// forever and grow memory without bound. The first Flush() switches the
-// writer to passthrough mode: buffered status/headers/body are forwarded to
-// the real writer immediately, every later Write/WriteHeader goes straight
-// through, and the response hooks can no longer rewrite the stream.
-type bufferedResponseWriter struct {
+// When htmlOnly is true, non-HTML responses switch immediately to passthrough
+// once their Content-Type is known (from the header or http.DetectContentType).
+// Streaming responses (SSE / MJPEG / chunked feeds) switch to passthrough on
+// the first Flush(), and responses exceeding limit pass through unmodified.
+type responseBuffer struct {
 	mu          sync.Mutex
 	header      http.Header
 	statusCode  int
 	body        bytes.Buffer
 	wroteHeader bool
-	streaming   bool // switched to passthrough after the first Flush()
-	forwarded   bool // status/headers already sent to the underlying writer
+	htmlOnly    bool
+	html        bool
+	streaming   bool // switched to passthrough
+	forwarded   bool // status/headers already sent to underlying writer
 	hijacked    bool
-	limit       int  // maximum buffered body bytes before passthrough
-	passthrough bool // buffering abandoned because the body exceeded limit
+	limit       int
+	overflowed  bool // buffering abandoned because body exceeded limit
 	underlying  http.ResponseWriter
 }
 
-func newBufferedResponseWriter(w http.ResponseWriter) *bufferedResponseWriter {
-	return &bufferedResponseWriter{header: make(http.Header), limit: maxHookBufferBytes, underlying: w}
+func newResponseBuffer(w http.ResponseWriter, limit int, htmlOnly bool) *responseBuffer {
+	return &responseBuffer{header: make(http.Header), limit: limit, htmlOnly: htmlOnly, underlying: w}
 }
 
-func (b *bufferedResponseWriter) passedThrough() bool {
+func (b *responseBuffer) passedThrough() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.passthrough
+	return b.overflowed
 }
 
-func (b *bufferedResponseWriter) Header() http.Header { return b.header }
+func (b *responseBuffer) Header() http.Header { return b.header }
 
-func (b *bufferedResponseWriter) WriteHeader(code int) {
+func (b *responseBuffer) WriteHeader(code int) {
 	b.mu.Lock()
 	if b.streaming {
 		if b.forwarded || b.hijacked {
@@ -464,19 +471,32 @@ func (b *bufferedResponseWriter) WriteHeader(code int) {
 			return
 		}
 		b.forwarded = true
-		status, header := code, b.header.Clone()
+		header := b.header.Clone()
 		b.mu.Unlock()
-		b.writeThrough(status, header)
+		b.writeThrough(code, header)
 		return
 	}
 	if !b.wroteHeader {
 		b.statusCode = code
 		b.wroteHeader = true
 	}
+	if b.htmlOnly {
+		if ct := b.header.Get("Content-Type"); ct != "" && !isHTMLContentType(ct) {
+			status, header, buffered, ok := b.enterPassthroughLocked(false)
+			b.mu.Unlock()
+			if ok {
+				b.writeThrough(status, header)
+				if len(buffered) > 0 {
+					_, _ = b.underlying.Write(buffered)
+				}
+			}
+			return
+		}
+	}
 	b.mu.Unlock()
 }
 
-func (b *bufferedResponseWriter) Write(p []byte) (int, error) {
+func (b *responseBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	if b.streaming {
 		b.mu.Unlock()
@@ -486,26 +506,62 @@ func (b *bufferedResponseWriter) Write(p []byte) (int, error) {
 		b.statusCode = http.StatusOK
 		b.wroteHeader = true
 	}
-	if b.body.Len()+len(p) > b.limit {
-		// Response is too large to rewrite: switch to passthrough mode and
-		// forward status/headers and the buffered body to the real writer
-		// immediately. Response hooks can no longer modify this response.
-		status, header, buffered := b.statusCode, b.header.Clone(), b.body.Bytes()
-		b.streaming = true
-		b.forwarded = true
-		b.passthrough = true
-		b.mu.Unlock()
-		b.writeThrough(status, header)
-		_, _ = b.underlying.Write(buffered)
-		_, _ = b.underlying.Write(p)
-		return len(p), nil
+	if b.htmlOnly && !b.html {
+		ct := b.header.Get("Content-Type")
+		if ct == "" {
+			ct = sniffContentType(b.body.Bytes(), p)
+			if ct != "" {
+				b.header.Set("Content-Type", ct)
+			}
+		}
+		if ct != "" {
+			if !isHTMLContentType(ct) {
+				status, header, buffered, ok := b.enterPassthroughLocked(false)
+				b.mu.Unlock()
+				if ok {
+					b.writeThrough(status, header)
+					if len(buffered) > 0 {
+						_, _ = b.underlying.Write(buffered)
+					}
+				}
+				return b.underlying.Write(p)
+			}
+			b.html = true
+		}
 	}
-	_, err := b.body.Write(p)
+	if b.body.Len()+len(p) > b.limit {
+		status, header, buffered, ok := b.enterPassthroughLocked(true)
+		b.mu.Unlock()
+		if ok {
+			b.writeThrough(status, header)
+			if len(buffered) > 0 {
+				_, _ = b.underlying.Write(buffered)
+			}
+		}
+		return b.underlying.Write(p)
+	}
+	n, err := b.body.Write(p)
 	b.mu.Unlock()
-	return len(p), err
+	return n, err
 }
 
-func (b *bufferedResponseWriter) status() int {
+func (b *responseBuffer) enterPassthroughLocked(overflow bool) (int, http.Header, []byte, bool) {
+	if b.streaming || b.hijacked {
+		return 0, nil, nil, false
+	}
+	b.streaming = true
+	b.forwarded = true
+	if overflow {
+		b.overflowed = true
+	}
+	status := b.statusCode
+	if !b.wroteHeader {
+		status = http.StatusOK
+	}
+	return status, b.header.Clone(), append([]byte(nil), b.body.Bytes()...), true
+}
+
+func (b *responseBuffer) status() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !b.wroteHeader {
@@ -514,17 +570,17 @@ func (b *bufferedResponseWriter) status() int {
 	return b.statusCode
 }
 
-func (b *bufferedResponseWriter) bodyBytes() []byte {
+func (b *responseBuffer) bodyBytes() []byte {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return append([]byte(nil), b.body.Bytes()...)
 }
 
-func (b *bufferedResponseWriter) apply(status int, header http.Header, body []byte) {
+func (b *responseBuffer) apply(status int, header http.Header, body []byte) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.streaming {
-		return // already streamed to the client; hooks cannot rewrite it
+		return
 	}
 	bodyChanged := !bytes.Equal(body, b.body.Bytes())
 	b.statusCode = status
@@ -533,32 +589,27 @@ func (b *bufferedResponseWriter) apply(status int, header http.Header, body []by
 	b.body.Reset()
 	_, _ = b.body.Write(body)
 	if bodyChanged {
-		// The rewritten body differs from the original response; a
-		// Content-Length copied from it is now stale and would truncate or
-		// hang the client. Drop it so Go recomputes the length (or falls
-		// back to chunked encoding).
 		b.header.Del("Content-Length")
 	}
 }
 
-func (b *bufferedResponseWriter) flushTo(w http.ResponseWriter) {
+// flush finalizes a buffered response. An optional transform may inspect or
+// replace headers and body right before writing to the underlying writer.
+func (b *responseBuffer) flush(transform func(header http.Header, body []byte) []byte) {
 	b.mu.Lock()
-	if b.streaming || b.hijacked {
-		b.mu.Unlock()
-		return // passthrough already forwarded everything
-	}
-	status, body, header := b.statusCode, append([]byte(nil), b.body.Bytes()...), b.header.Clone()
+	status, header, body, ok := b.enterPassthroughLocked(false)
 	b.mu.Unlock()
-	for name, values := range header {
-		for _, value := range values {
-			w.Header().Add(name, value)
-		}
+	if !ok {
+		return
 	}
-	w.WriteHeader(status)
-	_, _ = w.Write(body)
+	if transform != nil {
+		body = transform(header, body)
+	}
+	b.writeThrough(status, header)
+	_, _ = b.underlying.Write(body)
 }
 
-func (b *bufferedResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+func (b *responseBuffer) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	b.mu.Lock()
 	b.hijacked = true
 	b.mu.Unlock()
@@ -569,26 +620,22 @@ func (b *bufferedResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return hijacker.Hijack()
 }
 
-func (b *bufferedResponseWriter) Flush() {
+func (b *responseBuffer) Flush() {
 	b.mu.Lock()
-	if !b.streaming {
-		// First Flush: switch to passthrough mode and forward the buffered
-		// response to the real writer immediately.
-		b.streaming = true
-		status, body, header := b.statusCode, append([]byte(nil), b.body.Bytes()...), b.header.Clone()
-		b.mu.Unlock()
+	status, header, body, ok := b.enterPassthroughLocked(false)
+	b.mu.Unlock()
+	if ok {
 		b.writeThrough(status, header)
-		_, _ = b.underlying.Write(body)
-	} else {
-		b.mu.Unlock()
+		if len(body) > 0 {
+			_, _ = b.underlying.Write(body)
+		}
 	}
 	if flusher, ok := b.underlying.(http.Flusher); ok {
 		flusher.Flush()
 	}
 }
 
-// writeThrough forwards status and headers to the underlying writer once.
-func (b *bufferedResponseWriter) writeThrough(status int, header http.Header) {
+func (b *responseBuffer) writeThrough(status int, header http.Header) {
 	for name, values := range header {
 		for _, value := range values {
 			b.underlying.Header().Add(name, value)
@@ -597,14 +644,12 @@ func (b *bufferedResponseWriter) writeThrough(status int, header http.Header) {
 	b.underlying.WriteHeader(status)
 }
 
-func (b *bufferedResponseWriter) ReadFrom(r io.Reader) (int64, error) {
-	if !b.wroteHeader {
-		b.WriteHeader(http.StatusOK)
-	}
-	return io.Copy(b, r)
+func (b *responseBuffer) ReadFrom(r io.Reader) (int64, error) {
+	// Hide ReadFrom so io.Copy uses Write instead of dispatching back here.
+	return io.Copy(struct{ io.Writer }{b}, r)
 }
 
-func (b *bufferedResponseWriter) CloseNotify() <-chan bool {
+func (b *responseBuffer) CloseNotify() <-chan bool {
 	if notifier, ok := b.underlying.(interface{ CloseNotify() <-chan bool }); ok {
 		return notifier.CloseNotify()
 	}
@@ -612,7 +657,7 @@ func (b *bufferedResponseWriter) CloseNotify() <-chan bool {
 }
 
 var (
-	_ http.ResponseWriter = (*bufferedResponseWriter)(nil)
-	_ http.Hijacker       = (*bufferedResponseWriter)(nil)
-	_ http.Flusher        = (*bufferedResponseWriter)(nil)
+	_ http.ResponseWriter = (*responseBuffer)(nil)
+	_ http.Hijacker       = (*responseBuffer)(nil)
+	_ http.Flusher        = (*responseBuffer)(nil)
 )

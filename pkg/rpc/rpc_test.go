@@ -3,14 +3,13 @@ package rpc
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 )
 
 // helper to fetch handler (test only)
 func getHandler(name string) Handler {
-	muHandlers.RLock()
-	defer muHandlers.RUnlock()
-	return handlers[name]
+	return lookupHandler(name)
 }
 
 // 重复注册
@@ -95,6 +94,53 @@ func TestRpcHelp(t *testing.T) {
 	}
 }
 
+// TestRegistryScopeAndSensitivityConcurrentAccess exercises the read paths
+// together with their corresponding writers. The registry is shared by plugin
+// load/unload operations, so these accessors must not retain an entry pointer
+// after releasing regMu.
+func TestRegistryScopeAndSensitivityConcurrentAccess(t *testing.T) {
+	resetRegistry(t)
+	method := "test.concurrentRegistry"
+	if err := Register(method, func(context.Context, *JsonRpcRequest) (any, *JsonRpcError) {
+		return nil, nil
+	}); err != nil {
+		t.Fatalf("Register failed: %v", err)
+	}
+	t.Cleanup(func() {
+		regMu.Lock()
+		delete(registry, method)
+		regMu.Unlock()
+	})
+
+	const iterations = 2000
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < iterations; j++ {
+				_ = RequiredScope(method)
+				_ = HasExplicitMethodScope(method)
+				_ = IsSensitive(method)
+			}
+		}()
+	}
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < iterations; j++ {
+				RegisterMethodScope(method, ScopeFullAdmin)
+				MarkSensitive(method)
+			}
+		}()
+	}
+	wg.Wait()
+	if !HasExplicitMethodScope(method) || !IsSensitive(method) {
+		t.Fatal("concurrent registry writers did not leave method metadata registered")
+	}
+}
+
 // Test BindParams positional array -> struct mapping
 func TestBindParamsPositionalStruct(t *testing.T) {
 	resetRegistry(t)
@@ -134,29 +180,20 @@ func TestBindParamsPositionalStruct(t *testing.T) {
 // rpc.* methods created by init(). Without this, repeated runs (-count=N) fail
 // on "method already registered".
 func resetRegistry(t *testing.T) {
-
 	t.Helper()
-
 	clear := func() {
-
-		muHandlers.Lock()
-
-		for method := range handlers {
-
+		regMu.Lock()
+		for method, e := range registry {
 			if !strings.HasPrefix(method, "rpc.") {
-
-				delete(handlers, method)
-
+				e.handler = nil
+				e.meta = nil
+				if !e.hasScope && !e.sensitive {
+					delete(registry, method)
+				}
 			}
-
 		}
-
-		muHandlers.Unlock()
-
+		regMu.Unlock()
 	}
-
 	clear()
-
 	t.Cleanup(clear)
-
 }
