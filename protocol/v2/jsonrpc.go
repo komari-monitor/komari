@@ -182,7 +182,8 @@ type EventParams struct {
 }
 
 type TerminalRequestParams struct {
-	RequestID string `json:"request_id"`
+	RequestID        string `json:"request_id"`
+	ShellIntegration *bool  `json:"shell_integration,omitempty"`
 }
 
 type StartupConfigParams struct {

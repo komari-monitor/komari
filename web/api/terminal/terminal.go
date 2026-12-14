@@ -11,14 +11,15 @@ import (
 )
 
 type TerminalSession struct {
-	UUID            string
-	UserUUID        string
-	Browser         *connection.SafeConn
-	BrowserClientID string
-	Agent           *connection.SafeConn
-	RequesterIp     string
-	CreatedAt       time.Time
-	Forwarding      bool
+	UUID             string
+	UserUUID         string
+	Browser          *connection.SafeConn
+	BrowserClientID  string
+	Agent            *connection.SafeConn
+	RequesterIp      string
+	CreatedAt        time.Time
+	Forwarding       bool
+	ShellIntegration *bool
 	// browserPump / agentPump 确保同一条 SafeConn 至多只启动一个读循环协程；
 	// forwardStop 在单边断线或正常结束时关闭，唤醒当前活跃的 ForwardTerminal。
 	browserPump *connection.SafeConn
@@ -212,6 +213,7 @@ func suspendSide(id string, conn *connection.SafeConn, matchBrowser bool) {
 	}
 	var survivor *connection.SafeConn
 	clientUUID := ""
+	shellIntegration := true
 	if matchBrowser {
 		session.Browser = nil
 		session.BrowserClientID = ""
@@ -221,6 +223,7 @@ func suspendSide(id string, conn *connection.SafeConn, matchBrowser bool) {
 		survivor = session.Browser
 		if survivor != nil {
 			clientUUID = session.UUID
+			shellIntegration = session.shellIntegrationEnabled()
 		}
 	}
 	session.Forwarding = false
@@ -254,8 +257,21 @@ func suspendSide(id string, conn *connection.SafeConn, matchBrowser bool) {
 	notifyAbort(survivor)
 	// 浏览器仍在线而被控端掉线时，主动重发终端请求唤醒被控端（兼容不自动重连的旧版 Agent）。
 	if clientUUID != "" {
-		dispatchTerminalRequest(clientUUID, id)
+		dispatchTerminalRequest(clientUUID, id, shellIntegration)
 	}
+}
+
+func (s *TerminalSession) shellIntegrationEnabled() bool {
+	if s == nil || s.ShellIntegration == nil {
+		return true
+	}
+	return *s.ShellIntegration
+}
+
+func sessionShellIntegrationEnabled(id string) bool {
+	TerminalSessionsMutex.Lock()
+	defer TerminalSessionsMutex.Unlock()
+	return TerminalSessions[id].shellIntegrationEnabled()
 }
 
 func suspendBrowser(id string, conn *connection.SafeConn) { suspendSide(id, conn, true) }

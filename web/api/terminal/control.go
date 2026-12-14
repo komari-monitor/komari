@@ -50,6 +50,8 @@ const (
 	// 任意方向
 	controlTypeHeartbeat = "heartbeat"
 	controlTypeTerminate = "terminate"
+	// 被控端 → 浏览器（透传）
+	controlTypeMeta = "meta"
 	// 浏览器 → 被控端（透传）
 	controlTypeResize = "resize"
 

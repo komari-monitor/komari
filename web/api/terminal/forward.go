@@ -275,7 +275,7 @@ func pumpAgentFrames(id string, agent *connection.SafeConn) {
 					// 被控端结束（shell 退出等）：closeSession 会转给浏览器。
 					closeSessionIfCurrent(id, agent)
 					return
-				case controlTypeHeartbeat:
+				case controlTypeHeartbeat, controlTypeMeta:
 					browser, active := currentBrowserForAgent(id, agent)
 					if !active {
 						return
