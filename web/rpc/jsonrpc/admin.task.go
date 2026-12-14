@@ -12,11 +12,39 @@ import (
 // 任务查询 RPC2 方法（admin 命名空间）。
 
 func init() {
-	reg("getTasks", adminGetTasks, "List all exec tasks with results")
-	reg("getTaskById", adminGetTaskById, "Get an exec task by task_id")
-	reg("getTasksByClientId", adminGetTasksByClientId, "List tasks assigned to a client")
-	reg("getSpecificTaskResult", adminGetSpecificTaskResult, "Get a task result for a client")
-	reg("getTaskResultsByTaskId", adminGetTaskResultsByTaskId, "List results of a task")
+	regMeta("getTasks", adminGetTasks, rpc.MethodMeta{
+		Summary: "List all exec tasks with results",
+		Returns: "Task[]",
+	})
+	regMeta("getTaskById", adminGetTaskById, rpc.MethodMeta{
+		Summary: "Get an exec task by task_id",
+		Params: []rpc.ParamMeta{
+			{Name: "task_id", Type: "string", Required: true, Description: "Task ID"},
+		},
+		Returns: "{ task_id, clients, command, results }",
+	})
+	regMeta("getTasksByClientId", adminGetTasksByClientId, rpc.MethodMeta{
+		Summary: "List tasks assigned to a client",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+		},
+		Returns: "Task[]",
+	})
+	regMeta("getSpecificTaskResult", adminGetSpecificTaskResult, rpc.MethodMeta{
+		Summary: "Get a task result for a client",
+		Params: []rpc.ParamMeta{
+			{Name: "task_id", Type: "string", Required: true, Description: "Task ID"},
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+		},
+		Returns: "TaskResult",
+	})
+	regMeta("getTaskResultsByTaskId", adminGetTaskResultsByTaskId, rpc.MethodMeta{
+		Summary: "List results of a task",
+		Params: []rpc.ParamMeta{
+			{Name: "task_id", Type: "string", Required: true, Description: "Task ID"},
+		},
+		Returns: "TaskResult[]",
+	})
 }
 
 // projectTaskResults 投影任务结果，保持与原 REST 输出字段一致。

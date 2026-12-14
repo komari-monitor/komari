@@ -2,6 +2,7 @@ package filemanager
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -196,4 +197,114 @@ func resetUploadSessionsForTest() {
 		<-uploadSlots
 	}
 	uploadMu.Unlock()
+}
+
+func resetPreviewTokensForTest() {
+	previewTokenMu.Lock()
+	previewTokens = make(map[string]previewToken)
+	previewTokenMu.Unlock()
+}
+
+func TestCreateAndLookupTransferTokenDefaultsAndValidation(t *testing.T) {
+	resetPreviewTokensForTest()
+	t.Cleanup(resetPreviewTokensForTest)
+
+	if previewTokenTTL != 30*time.Minute || uploadSessionTTL != 30*time.Minute {
+		t.Fatalf("previewTokenTTL=%s uploadSessionTTL=%s, want both 30m", previewTokenTTL, uploadSessionTTL)
+	}
+
+	dl, err := CreateTransferToken("node-1", "/var/log/app.log", "", 0, "user-1")
+	if err != nil {
+		t.Fatalf("CreateTransferToken download default failed: %v", err)
+	}
+	if dl.Action != "download" {
+		t.Fatalf("default action = %q, want download", dl.Action)
+	}
+	if dl.ExpiresIn != 1800 {
+		t.Fatalf("default expires_in = %d, want 1800", dl.ExpiresIn)
+	}
+
+	gotDL, ok := lookupPreviewToken("node-1", dl.Token)
+	if !ok || gotDL.Path != "/var/log/app.log" || gotDL.Action != "download" || gotDL.Actor != "user-1" {
+		t.Fatalf("lookupPreviewToken download got %+v, ok=%v", gotDL, ok)
+	}
+	if _, wrongNode := lookupPreviewToken("node-2", dl.Token); wrongNode {
+		t.Fatal("token unexpectedly matched wrong client UUID")
+	}
+
+	up, err := CreateTransferToken("node-1", "/tmp/big.bin", "upload", 45*time.Minute, "api:key1")
+	if err != nil {
+		t.Fatalf("CreateTransferToken upload custom TTL failed: %v", err)
+	}
+	if up.Action != "upload" || up.ExpiresIn != 2700 {
+		t.Fatalf("unexpected upload token info: %+v", up)
+	}
+
+	if _, err := CreateTransferToken("node-1", "/tmp/a", "delete", 0, ""); err == nil {
+		t.Fatal("expected error for invalid action")
+	}
+	if _, err := CreateTransferToken("node-1", "/tmp/a", "upload", 5*time.Second, ""); err == nil {
+		t.Fatal("expected error for ttl below minimum")
+	}
+	if _, err := CreateTransferToken("node-1", "/tmp/a", "upload", 48*time.Hour, ""); err == nil {
+		t.Fatal("expected error for ttl above maximum")
+	}
+}
+
+func TestPreviewUploadEnforcesTokenActionAndPath(t *testing.T) {
+	resetPreviewTokensForTest()
+	t.Cleanup(resetPreviewTokensForTest)
+	gin.SetMode(gin.TestMode)
+
+	dl, err := CreateTransferToken("node-1", "/tmp/read.txt", "download", 0, "user-1")
+	if err != nil {
+		t.Fatalf("CreateTransferToken failed: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Params = gin.Params{{Key: "uuid", Value: "node-1"}}
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/preview/client/node-1/file/upload?preview_token="+dl.Token+"&operation=init", strings.NewReader(`{"size":10}`))
+	PreviewUpload(c)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("download token used for upload returned status %d, want 403", rec.Code)
+	}
+
+	up, err := CreateTransferToken("node-1", "/tmp/write.txt", "upload", 0, "user-1")
+	if err != nil {
+		t.Fatalf("CreateTransferToken upload failed: %v", err)
+	}
+	rec2 := httptest.NewRecorder()
+	c2, _ := gin.CreateTestContext(rec2)
+	c2.Params = gin.Params{{Key: "uuid", Value: "node-1"}}
+	c2.Request = httptest.NewRequest(http.MethodPost, "/api/preview/client/node-1/file/upload?preview_token="+up.Token+"&operation=init", strings.NewReader(`{"path":"/tmp/other.txt","size":10}`))
+	c2.Request.Header.Set("Content-Type", "application/json")
+	PreviewUpload(c2)
+	if rec2.Code != http.StatusForbidden {
+		t.Fatalf("mismatched path in upload init returned status %d, want 403", rec2.Code)
+	}
+
+	// Empty chunked body (ContentLength == -1) with query size should succeed.
+	resetUploadSessionsForTest()
+	t.Cleanup(resetUploadSessionsForTest)
+	rec3 := httptest.NewRecorder()
+	c3, _ := gin.CreateTestContext(rec3)
+	c3.Params = gin.Params{{Key: "uuid", Value: "node-1"}}
+	req3 := httptest.NewRequest(http.MethodPost, "/api/preview/client/node-1/file/upload?preview_token="+up.Token+"&operation=init&size=1024", io.NopCloser(strings.NewReader("")))
+	req3.ContentLength = -1
+	c3.Request = req3
+	PreviewUpload(c3)
+	if rec3.Code != http.StatusOK || !strings.Contains(rec3.Body.String(), "upload_id") {
+		t.Fatalf("chunked empty-body init returned status %d: %s", rec3.Code, rec3.Body.String())
+	}
+
+	// Explicit ttl_seconds=0 on CreatePreviewToken must be rejected with 400.
+	rec4 := httptest.NewRecorder()
+	c4, _ := gin.CreateTestContext(rec4)
+	c4.Params = gin.Params{{Key: "uuid", Value: "node-1"}}
+	c4.Request = httptest.NewRequest(http.MethodGet, "/api/admin/client/node-1/file/preview-token?path=/tmp/a&ttl_seconds=0", nil)
+	CreatePreviewToken(c4)
+	if rec4.Code != http.StatusBadRequest {
+		t.Fatalf("CreatePreviewToken ttl_seconds=0 returned status %d, want 400", rec4.Code)
+	}
 }

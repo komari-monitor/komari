@@ -21,25 +21,51 @@ func init() {
 	RegisterWithGroupAndMeta("getClientTraffic", rpc.RoleAdmin, adminGetClientTraffic, &rpc.MethodMeta{
 		Name:    "admin:getClientTraffic",
 		Summary: "Get a client's traffic cycle and usage",
-		Params:  []rpc.ParamMeta{{Name: "uuid", Type: "string", Required: true}},
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "check_agent_config", Type: "boolean", Description: "Also query live agent month_rotate config when online"},
+		},
 		Returns: "Traffic cycle configuration, current usage, and quota",
 	})
 	RegisterWithGroupAndMeta("updateClientTrafficConfig", rpc.RoleAdmin, adminUpdateClientTrafficConfig, &rpc.MethodMeta{
 		Name:    "admin:updateClientTrafficConfig",
 		Summary: "Update a client's traffic cycle and quota",
-		Params:  []rpc.ParamMeta{{Name: "uuid", Type: "string", Required: true}},
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "mode", Type: "string", Required: true, Description: "Cycle mode: agent | monthly | fixed_days"},
+			{Name: "reset_day", Type: "integer", Description: "Day of month (1-31) when mode=monthly"},
+			{Name: "interval_days", Type: "integer", Description: "Cycle length in days when mode=fixed_days"},
+			{Name: "anchor_date", Type: "string", Description: "Cycle start date (YYYY-MM-DD)"},
+			{Name: "anchor_at", Type: "string", Description: "Cycle start RFC3339 timestamp"},
+			{Name: "timezone", Type: "string", Description: "IANA timezone (e.g. Asia/Shanghai)"},
+			{Name: "traffic_limit", Type: "integer", Description: "Monthly/cycle quota in bytes (0 = unlimited)"},
+			{Name: "traffic_limit_type", Type: "string", Description: "Quota calculation type: sum | max | min | up | down"},
+			{Name: "preserve_current_usage", Type: "boolean", Description: "Carry over existing usage when switching modes"},
+		},
 		Returns: "null",
 	})
 	RegisterWithGroupAndMeta("calibrateClientTraffic", rpc.RoleAdmin, adminCalibrateClientTraffic, &rpc.MethodMeta{
 		Name:    "admin:calibrateClientTraffic",
 		Summary: "Calibrate a client's current traffic cycle",
-		Params:  []rpc.ParamMeta{{Name: "uuid", Type: "string", Required: true}},
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "target_up", Type: "integer", Description: "Target effective upload bytes"},
+			{Name: "target_down", Type: "integer", Description: "Target effective download bytes"},
+			{Name: "target_total", Type: "integer", Description: "Target total bytes"},
+			{Name: "delta_up", Type: "integer", Description: "Upload byte adjustment"},
+			{Name: "delta_down", Type: "integer", Description: "Download byte adjustment"},
+			{Name: "suppress_alert", Type: "boolean", Description: "Sync traffic alert state after calibration"},
+			{Name: "note", Type: "string", Description: "Audit note"},
+		},
 		Returns: "Calibration before and after values",
 	})
 	RegisterWithGroupAndMeta("resetClientTrafficCycle", rpc.RoleAdmin, adminResetClientTrafficCycle, &rpc.MethodMeta{
 		Name:    "admin:resetClientTrafficCycle",
 		Summary: "Reset a client's current traffic cycle",
-		Params:  []rpc.ParamMeta{{Name: "uuid", Type: "string", Required: true}},
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "note", Type: "string", Description: "Optional audit note"},
+		},
 		Returns: "null",
 	})
 }

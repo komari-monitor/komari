@@ -48,6 +48,7 @@ type Principal struct {
 	APIKeyID     string
 	APIKeyName   string
 	APIKeyScopes []string
+	DataMasking  bool
 	Roles        []string
 }
 
@@ -68,12 +69,17 @@ func NewAPIKeyPrincipal() *Principal {
 }
 
 func NewScopedAPIKeyPrincipal(id, name string, scopes []string) *Principal {
+	return NewScopedAPIKeyPrincipalWithMasking(id, name, scopes, false)
+}
+
+func NewScopedAPIKeyPrincipalWithMasking(id, name string, scopes []string, dataMasking bool) *Principal {
 	return &Principal{
 		Type:         PrincipalAPIKey,
 		IsAPIKey:     true,
 		APIKeyID:     id,
 		APIKeyName:   name,
 		APIKeyScopes: slices.Clone(scopes),
+		DataMasking:  dataMasking,
 		Roles:        []string{RoleAdmin},
 	}
 }

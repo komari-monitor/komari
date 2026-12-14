@@ -38,6 +38,9 @@ func init() {
 	RegisterWithGroupAndMeta("deleteSession", rpc.RoleAdmin, adminDeleteSession, &rpc.MethodMeta{
 		Name:    "admin:deleteSession",
 		Summary: "Delete a session by token",
+		Params: []rpc.ParamMeta{
+			{Name: "session", Type: "string", Required: true, Description: "Session token to delete"},
+		},
 		Returns: "null",
 	})
 	RegisterWithGroupAndMeta("deleteAllSessions", rpc.RoleAdmin, adminDeleteAllSessions, &rpc.MethodMeta{
@@ -56,9 +59,11 @@ func init() {
 		Returns: "{ last_run_version: string | null }",
 	})
 	RegisterWithGroupAndMeta("editSettings", rpc.RoleAdmin, adminEditSettings, &rpc.MethodMeta{
-		Name:    "admin:editSettings",
-		Summary: "Update settings (partial)",
-		Returns: "null | { restart_required: true, guide_path: string }",
+		Name:             "admin:editSettings",
+		Summary:          "Update settings (partial)",
+		Description:      "Pass setting key/value pairs directly in the parameter object.",
+		AdditionalParams: true,
+		Returns:          "null | { restart_required: true, guide_path: string }",
 	})
 	RegisterWithGroupAndMeta("clearAllRecords", rpc.RoleAdmin, adminClearAllRecords, &rpc.MethodMeta{
 		Name:    "admin:clearAllRecords",
@@ -66,8 +71,13 @@ func init() {
 		Returns: "null",
 	})
 	RegisterWithGroupAndMeta("orderClients", rpc.RoleAdmin, adminOrderClients, &rpc.MethodMeta{
-		Name:    "admin:orderClients",
-		Summary: "Reorder clients (map of uuid->weight)",
+		Name:             "admin:orderClients",
+		Summary:          "Reorder clients (map of uuid->weight)",
+		Description:      "Pass either { \"<uuid>\": <weight> } directly or { \"order\": { \"<uuid>\": <weight> } }.",
+		AdditionalParams: true,
+		Params: []rpc.ParamMeta{
+			{Name: "order", Type: "object", Description: "Optional wrapper map of client UUID -> integer weight"},
+		},
 		Returns: "null",
 	})
 }
@@ -415,7 +425,13 @@ func adminClearAllRecords(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc
 func adminOrderClients(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var order map[string]int
 	if err := req.BindParams(&order); err != nil {
-		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid or missing request body: "+err.Error(), nil)
+		var wrapped struct {
+			Order map[string]int `json:"order"`
+		}
+		if err2 := req.BindParams(&wrapped); err2 != nil || wrapped.Order == nil {
+			return nil, rpc.MakeError(rpc.InvalidParams, "Invalid or missing request body: "+err.Error(), nil)
+		}
+		order = wrapped.Order
 	}
 	db := dbcore.GetDBInstance()
 	for uuid, weight := range order {

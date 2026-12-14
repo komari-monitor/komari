@@ -247,6 +247,7 @@ type ContextMeta struct {
 	SessionToken   string
 	RemoteIP       string
 	UserAgent      string
+	RequestOrigin  string
 	TempShareValid bool
 }
 

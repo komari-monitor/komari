@@ -21,9 +21,40 @@ import (
 const defaultMetricQueryPoints = 500
 
 func init() {
-	regPublic("listMetricDefinitions", listMetricDefinitionsHandler, "List public metric definitions")
-	regPublic("queryMetrics", publicQueryMetrics, "Query metric points")
-	regPublic("getPingMetricStats", publicGetPingMetricStats, "Get ping metric statistics")
+	regPublicMeta("listMetricDefinitions", listMetricDefinitionsHandler, rpc.MethodMeta{
+		Summary: "List public metric definitions",
+		Returns: "MetricDefinition[]",
+	})
+	regPublicMeta("queryMetrics", publicQueryMetrics, rpc.MethodMeta{
+		Summary: "Query metric points",
+		Params: []rpc.ParamMeta{
+			{Name: "metric_key", Type: "string", Description: "Metric key name (e.g. cpu.usage)"},
+			{Name: "metric_keys", Type: "string[]", Description: "Multiple metric keys"},
+			{Name: "entity_id", Type: "string", Description: "Client UUID"},
+			{Name: "entity_ids", Type: "string[]", Description: "Multiple client UUIDs"},
+			{Name: "hours", Type: "number", Description: "Lookback window in hours"},
+			{Name: "start", Type: "string", Description: "RFC3339 start timestamp"},
+			{Name: "end", Type: "string", Description: "RFC3339 end timestamp"},
+			{Name: "aggregation", Type: "string", Description: "Downsampling aggregation"},
+			{Name: "max_points", Type: "integer", Description: "Maximum points per series (default 500)"},
+			{Name: "fill_empty", Type: "boolean", Description: "Fill missing buckets with nulls"},
+			{Name: "tags", Type: "object", Description: "Tag filter key-value map"},
+		},
+		Returns: "{ series: MetricSeries[] }",
+	})
+	regPublicMeta("getPingMetricStats", publicGetPingMetricStats, rpc.MethodMeta{
+		Summary: "Get ping metric statistics",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Description: "Client UUID"},
+			{Name: "task_id", Type: "integer", Description: "Ping task ID"},
+			{Name: "task_ids", Type: "integer[]", Description: "Multiple ping task IDs"},
+			{Name: "hours", Type: "number", Description: "Lookback window in hours"},
+			{Name: "start", Type: "string", Description: "RFC3339 start timestamp"},
+			{Name: "end", Type: "string", Description: "RFC3339 end timestamp"},
+			{Name: "max_points", Type: "integer", Description: "Maximum bucket points"},
+		},
+		Returns: "{ tasks: PingMetricTaskStats[] }",
+	})
 }
 
 type publicMetricQueryParams struct {

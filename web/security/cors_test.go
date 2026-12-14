@@ -192,3 +192,35 @@ func performCORSRequest(handler http.Handler, method, path, host, origin string)
 	handler.ServeHTTP(response, request)
 	return response
 }
+
+func TestCorsAllowsMCPHeadersOnAuthorizationPreflight(t *testing.T) {
+	setupCORSConfigDB(t, "")
+	router := setupCORSRouter(true, "")
+	router.POST("/api/mcp", func(c *gin.Context) {
+		c.String(http.StatusOK, "ok")
+	})
+
+	req := httptest.NewRequest(http.MethodOptions, "/api/mcp", nil)
+	req.Host = "panel.example"
+	req.Header.Set("Origin", "https://claude.ai")
+	req.Header.Set("Access-Control-Request-Method", http.MethodPost)
+	req.Header.Set("Access-Control-Request-Headers", "Authorization, Content-Type, MCP-Protocol-Version, Mcp-Session-Id")
+	resp := httptest.NewRecorder()
+	router.ServeHTTP(resp, req)
+
+	if resp.Code != http.StatusNoContent {
+		t.Fatalf("preflight status = %d, want 204", resp.Code)
+	}
+	allowHeaders := resp.Header().Get("Access-Control-Allow-Headers")
+	for _, want := range []string{"Mcp-Session-Id", "MCP-Protocol-Version", "Last-Event-ID"} {
+		if !strings.Contains(allowHeaders, want) {
+			t.Fatalf("Access-Control-Allow-Headers = %q, missing %s", allowHeaders, want)
+		}
+	}
+	exposeHeaders := resp.Header().Get("Access-Control-Expose-Headers")
+	for _, want := range []string{"Mcp-Session-Id", "MCP-Protocol-Version"} {
+		if !strings.Contains(exposeHeaders, want) {
+			t.Fatalf("Access-Control-Expose-Headers = %q, missing %s", exposeHeaders, want)
+		}
+	}
+}

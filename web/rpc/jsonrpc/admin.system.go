@@ -40,10 +40,30 @@ func init() {
 		},
 		Returns: "{ logs: Log[], total: number }",
 	})
-	reg("exec", adminExec, "Execute a command on clients")
+	RegisterWithGroupAndMeta("exec", rpc.RoleAdmin, adminExec, &rpc.MethodMeta{
+		Name:        "admin:exec",
+		Summary:     "Execute a command on clients (Linux sh / Windows PowerShell)",
+		Description: "Executes a command on one or more clients. Pass wait_seconds > 0 for synchronous execution that returns results immediately when finished (falling back to running task_id on timeout).",
+		Params: []rpc.ParamMeta{
+			{Name: "command", Type: "string", Required: true, Description: "Shell (Linux/macOS) or PowerShell (Windows) command to execute"},
+			{Name: "clients", Type: "string[]", Required: true, Description: "Target client UUIDs"},
+			{Name: "wait_seconds", Type: "number", Required: false, Description: "Optional synchronous wait timeout in seconds (0 = async task_id only, max 300)"},
+			{Name: "max_output_bytes", Type: "number", Required: false, Description: "Optional output truncation limit per client when wait_seconds > 0"},
+		},
+		Returns: "{ task_id, clients, queued_clients, offline_clients?, completed?, timed_out?, results? }",
+	})
 
-	reg("testSendMessage", adminTestSendMessage, "Send a test notification")
-	reg("testGeoip", adminTestGeoip, "Test GeoIP lookup")
+	regMeta("testSendMessage", adminTestSendMessage, rpc.MethodMeta{
+		Summary: "Send a test notification",
+		Returns: "null",
+	})
+	regMeta("testGeoip", adminTestGeoip, rpc.MethodMeta{
+		Summary: "Test GeoIP lookup",
+		Params: []rpc.ParamMeta{
+			{Name: "ip", Type: "string", Description: "IPv4 or IPv6 address (defaults to caller remote IP)"},
+		},
+		Returns: "GeoIP record",
+	})
 	// 远程命令执行属敏感操作：除 admin 角色外，还需通过敏感操作二次验证。
 	rpc.MarkSensitive("admin:exec")
 }
@@ -120,8 +140,10 @@ func filterAdminLogsBySearch(query *gorm.DB, search string) *gorm.DB {
 
 func adminExec(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var params struct {
-		Command string   `json:"command"`
-		Clients []string `json:"clients"`
+		Command        string   `json:"command"`
+		Clients        []string `json:"clients"`
+		WaitSeconds    float64  `json:"wait_seconds"`
+		MaxOutputBytes int      `json:"max_output_bytes"`
 	}
 
 	req.BindParams(&params)
@@ -130,6 +152,16 @@ func adminExec(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcE
 	}
 	if len(params.Clients) == 0 {
 		return nil, rpc.MakeError(rpc.InvalidParams, "clients is required", nil)
+	}
+	const maxExecWaitSeconds = 300.0
+	if params.WaitSeconds < 0 {
+		return nil, rpc.MakeError(rpc.InvalidParams, "wait_seconds must be non-negative", nil)
+	}
+	if params.WaitSeconds > maxExecWaitSeconds {
+		params.WaitSeconds = maxExecWaitSeconds
+	}
+	if params.MaxOutputBytes < 0 {
+		return nil, rpc.MakeError(rpc.InvalidParams, "max_output_bytes must be non-negative", nil)
 	}
 
 	var onlineClients, queuedClients, offlineClients []string
@@ -151,6 +183,16 @@ func adminExec(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcE
 	if err := tasks.CreateTask(taskId, taskClients, params.Command); err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to create task: "+err.Error(), nil)
 	}
+
+	var (
+		waitCh     <-chan struct{}
+		waitCancel func()
+	)
+	if params.WaitSeconds > 0 {
+		waitCh, waitCancel = tasks.RegisterTaskWaiter(taskId)
+		defer waitCancel()
+	}
+
 	for _, uuid := range onlineClients {
 		payload, _ := json.Marshal(v2.Request{JSONRPC: v2.Version, Method: v2.MethodAgentExec, Params: v2.ExecParams{TaskID: taskId, Command: params.Command}})
 		client := agent_runtime.GetConnectedClients()[uuid]
@@ -186,11 +228,43 @@ func adminExec(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcE
 			tasks.SaveTaskResult(taskId, uuid, "Client offline!", -1, time.Now().UTC())
 		}
 	}
+	if params.WaitSeconds > 0 {
+		waitDur := time.Duration(params.WaitSeconds * float64(time.Second))
+		results, completed, err := tasks.WaitForTask(ctx, taskId, taskClients, waitCh, waitDur)
+		if err != nil {
+			return nil, rpc.MakeError(rpc.InternalError, "Failed while waiting for task results: "+err.Error(), nil)
+		}
+		if params.MaxOutputBytes > 0 {
+			for i := range results {
+				results[i].Result = truncateOutputBytes(results[i].Result, params.MaxOutputBytes)
+			}
+		}
+		return map[string]any{
+			"task_id":         taskId,
+			"clients":         onlineClients,
+			"queued_clients":  queuedClients,
+			"offline_clients": offlineClients,
+			"completed":       completed,
+			"timed_out":       !completed,
+			"results":         projectTaskResults(results),
+		}, nil
+	}
 	return map[string]any{
 		"task_id":        taskId,
 		"clients":        onlineClients,
 		"queued_clients": queuedClients,
 	}, nil
+}
+
+func truncateOutputBytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && (s[cut]&0xc0) == 0x80 {
+		cut--
+	}
+	return fmt.Sprintf("%s\n... (truncated, total %d bytes)", s[:cut], len(s))
 }
 
 func adminTestSendMessage(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {

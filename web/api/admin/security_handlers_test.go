@@ -385,3 +385,60 @@ func TestTwoFactorStepUpFlowAndIPBinding(t *testing.T) {
 		t.Fatalf("POST /api-keys after step-up lock = %d, want 401", wAfterLock.Code)
 	}
 }
+
+func TestAPIKeyDataMaskingUpdateRequires2FA(t *testing.T) {
+	resetAdminSecurityDB(t)
+
+	user, err := accounts.CreateAccount("mask-2fa-admin", "Strong-password1")
+	if err != nil {
+		t.Fatalf("create account: %v", err)
+	}
+	setup, err := accounts.Start2FASetup(user.UUID)
+	if err != nil {
+		t.Fatalf("Start2FASetup: %v", err)
+	}
+	totpCode, err := totp.GenerateCode(setup.Secret, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("generate totp: %v", err)
+	}
+	if _, err := accounts.Confirm2FASetup(user.UUID, setup.SetupToken, totpCode); err != nil {
+		t.Fatalf("Confirm2FASetup: %v", err)
+	}
+	created, _, err := accounts.CreateAPIKey(accounts.CreateAPIKeyInput{
+		UserUUID:    user.UUID,
+		Name:        "Masked Key",
+		Scopes:      []string{rpc.ScopeNodesRead},
+		DataMasking: true,
+	})
+	if err != nil || !created.DataMasking {
+		t.Fatalf("CreateAPIKey masked failed: %v, data_masking=%v", err, created.DataMasking)
+	}
+
+	r := setupAdminSecurityRouter(user.UUID, false)
+	call := func(method, path string, body any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(method, path, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = "198.51.100.10:22222"
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w
+	}
+
+	maskedFalse := false
+	wUnmaskNo2FA := call(http.MethodPatch, "/api/admin/api-keys/"+created.ID, map[string]any{
+		"data_masking": &maskedFalse,
+	})
+	if wUnmaskNo2FA.Code != http.StatusUnauthorized {
+		t.Fatalf("disabling data_masking without 2FA = %d, want 401", wUnmaskNo2FA.Code)
+	}
+	// Pass a valid 2FA code (if Confirm2FASetup burned current slot, compute fresh recovery or step-up won't collide; Verify2FA handles TOTP step).
+	// Wait: Confirm2FASetup only verifies setup; API keys call Verify2FA independently or let's allow step-up if Confirm didn't set replay.
+	wUnmaskWith2FA := call(http.MethodPatch, "/api/admin/api-keys/"+created.ID, map[string]any{
+		"data_masking": &maskedFalse,
+		"2fa_code":     totpCode,
+	})
+	if wUnmaskWith2FA.Code != http.StatusOK {
+		t.Fatalf("disabling data_masking with 2FA = %d: %s", wUnmaskWith2FA.Code, wUnmaskWith2FA.Body.String())
+	}
+}

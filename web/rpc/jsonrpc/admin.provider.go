@@ -17,8 +17,21 @@ import (
 // 消息发送器与 OIDC 提供者配置 RPC2 方法（admin 命名空间）。
 
 func init() {
-	reg("getOidcProvider", adminGetOidc, "Get OIDC provider config or templates")
-	reg("setOidcProvider", adminSetOidc, "Set OIDC provider config")
+	regMeta("getOidcProvider", adminGetOidc, rpc.MethodMeta{
+		Summary: "Get OIDC provider config or templates",
+		Params: []rpc.ParamMeta{
+			{Name: "provider", Type: "string", Description: "Optional provider name (omit to list all templates)"},
+		},
+		Returns: "OidcProvider | OidcProvider[]",
+	})
+	regMeta("setOidcProvider", adminSetOidc, rpc.MethodMeta{
+		Summary: "Set OIDC provider config",
+		Params: []rpc.ParamMeta{
+			{Name: "name", Type: "string", Required: true, Description: "Provider name"},
+			{Name: "addition", Type: "string", Required: true, Description: "JSON-encoded provider config string"},
+		},
+		Returns: "{ message: string }",
+	})
 }
 
 func adminGetOidc(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {

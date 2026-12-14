@@ -20,16 +20,59 @@ import (
 // 通知相关 RPC2 方法（admin 命名空间）：离线通知、发送通知。
 
 func init() {
-	reg("listNotificationChannels", adminListNotificationChannels, "List notification channels")
-	reg("getNotificationChannelConfiguration", adminGetNotificationChannelConfiguration, "Get notification channel configuration")
-	reg("setNotificationChannelConfiguration", adminSetNotificationChannelConfiguration, "Set notification channel configuration")
+	regMeta("listNotificationChannels", adminListNotificationChannels, rpc.MethodMeta{
+		Summary: "List notification channels",
+		Returns: "NotificationChannel[]",
+	})
+	regMeta("getNotificationChannelConfiguration", adminGetNotificationChannelConfiguration, rpc.MethodMeta{
+		Summary: "Get notification channel configuration",
+		Params: []rpc.ParamMeta{
+			{Name: "id", Type: "string", Required: true, Description: "Notification channel ID"},
+		},
+		Returns: "{ configuration, data }",
+	})
+	regMeta("setNotificationChannelConfiguration", adminSetNotificationChannelConfiguration, rpc.MethodMeta{
+		Summary: "Set notification channel configuration",
+		Params: []rpc.ParamMeta{
+			{Name: "id", Type: "string", Required: true, Description: "Notification channel ID"},
+			{Name: "data", Type: "object", Required: true, Description: "Channel configuration key-value map"},
+		},
+		Returns: "null",
+	})
 	// offline notifications
-	reg("listOfflineNotifications", adminListOfflineNotifications, "List offline notifications")
-	reg("editOfflineNotification", adminEditOfflineNotification, "Edit offline notifications")
-	reg("enableOfflineNotification", adminEnableOfflineNotification, "Enable offline notifications for clients")
-	reg("disableOfflineNotification", adminDisableOfflineNotification, "Disable offline notifications for clients")
+	regMeta("listOfflineNotifications", adminListOfflineNotifications, rpc.MethodMeta{
+		Summary: "List offline notifications",
+		Returns: "OfflineNotification[]",
+	})
+	regMeta("editOfflineNotification", adminEditOfflineNotification, rpc.MethodMeta{
+		Summary: "Edit offline notifications",
+		Params: []rpc.ParamMeta{
+			{Name: "notifications", Type: "object[]", Required: true, Description: "Array of { client, enable, grace_period } objects (or pass raw array in JSON-RPC)"},
+		},
+		Returns: "null",
+	})
+	regMeta("enableOfflineNotification", adminEnableOfflineNotification, rpc.MethodMeta{
+		Summary: "Enable offline notifications for clients",
+		Params: []rpc.ParamMeta{
+			{Name: "uuids", Type: "string[]", Required: true, Description: "Client UUIDs to enable (or pass raw array in JSON-RPC)"},
+		},
+		Returns: "null",
+	})
+	regMeta("disableOfflineNotification", adminDisableOfflineNotification, rpc.MethodMeta{
+		Summary: "Disable offline notifications for clients",
+		Params: []rpc.ParamMeta{
+			{Name: "uuids", Type: "string[]", Required: true, Description: "Client UUIDs to disable (or pass raw array in JSON-RPC)"},
+		},
+		Returns: "null",
+	})
 	// send notification
-	reg("sendNotification", adminSendNotification, "Send a notification")
+	regMeta("sendNotification", adminSendNotification, rpc.MethodMeta{
+		Summary: "Send a notification",
+		Params: []rpc.ParamMeta{
+			{Name: "event", Type: "object", Required: true, Description: "EventMessage object { event, clients, time, message, emoji }"},
+		},
+		Returns: "null",
+	})
 }
 
 func adminListNotificationChannels(_ context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
@@ -131,6 +174,11 @@ func reg(name string, h rpc.Handler, summary string) {
 	RegisterWithGroupAndMeta(name, rpc.RoleAdmin, h, &rpc.MethodMeta{Name: "admin:" + name, Summary: summary})
 }
 
+func regMeta(name string, h rpc.Handler, meta rpc.MethodMeta) {
+	meta.Name = rpc.RoleAdmin + ":" + name
+	RegisterWithGroupAndMeta(name, rpc.RoleAdmin, h, &meta)
+}
+
 func adminListOfflineNotifications(_ context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var notifications []models.OfflineNotification
 	if err := dbcore.GetDBInstance().Model(&models.OfflineNotification{}).Find(&notifications).Error; err != nil {
@@ -142,7 +190,13 @@ func adminListOfflineNotifications(_ context.Context, _ *rpc.JsonRpcRequest) (an
 func adminEditOfflineNotification(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var notifications []models.OfflineNotification
 	if err := req.BindParams(&notifications); err != nil {
-		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid request body: "+err.Error(), nil)
+		var wrapped struct {
+			Notifications []models.OfflineNotification `json:"notifications"`
+		}
+		if err2 := req.BindParams(&wrapped); err2 != nil || wrapped.Notifications == nil {
+			return nil, rpc.MakeError(rpc.InvalidParams, "Invalid request body: "+err.Error(), nil)
+		}
+		notifications = wrapped.Notifications
 	}
 	if len(notifications) == 0 {
 		return nil, rpc.MakeError(rpc.InvalidParams, "At least one notification is required", nil)
@@ -189,7 +243,13 @@ func adminEditOfflineNotification(ctx context.Context, req *rpc.JsonRpcRequest) 
 func setOfflineNotificationEnable(ctx context.Context, req *rpc.JsonRpcRequest, enable bool) *rpc.JsonRpcError {
 	var uuids []string
 	if err := req.BindParams(&uuids); err != nil {
-		return rpc.MakeError(rpc.InvalidParams, "Invalid request body: "+err.Error(), nil)
+		var wrapped struct {
+			UUIDs []string `json:"uuids"`
+		}
+		if err2 := req.BindParams(&wrapped); err2 != nil || wrapped.UUIDs == nil {
+			return rpc.MakeError(rpc.InvalidParams, "Invalid request body: "+err.Error(), nil)
+		}
+		uuids = wrapped.UUIDs
 	}
 	notifications := make([]models.OfflineNotification, 0, len(uuids))
 	for _, uuid := range uuids {

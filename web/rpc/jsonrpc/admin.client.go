@@ -29,10 +29,18 @@ func init() {
 		Returns: "{ uuid: string, token: string }",
 	})
 	RegisterWithGroupAndMeta("editClient", rpc.RoleAdmin, adminEditClient, &rpc.MethodMeta{
-		Name:    "admin:editClient",
-		Summary: "Edit a client (partial update)",
+		Name:             "admin:editClient",
+		Summary:          "Edit a client (partial update)",
+		Description:      "Updates client fields such as name, group, tags, region, remark, public_remark, weight, hidden, billing fields, or traffic_limit.",
+		AdditionalParams: true,
 		Params: []rpc.ParamMeta{
 			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "name", Type: "string", Description: "Display name"},
+			{Name: "group", Type: "string", Description: "Group name"},
+			{Name: "tags", Type: "string", Description: "Comma/semicolon separated tags"},
+			{Name: "remark", Type: "string", Description: "Private admin remark"},
+			{Name: "public_remark", Type: "string", Description: "Public remark"},
+			{Name: "hidden", Type: "boolean", Description: "Hide node from guests"},
 		},
 		Returns: "null",
 	})

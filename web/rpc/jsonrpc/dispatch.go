@@ -55,7 +55,15 @@ func Dispatch(ctx context.Context, meta *rpc.ContextMeta, req *rpc.JsonRpcReques
 		return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, "Permission denied", nil)
 	}
 
-	return rpc.CallWithContext(rpc.NewContextWithMeta(ctx, meta), req.ID, req.Method, req.Params)
+	resp := rpc.CallWithContext(rpc.NewContextWithMeta(ctx, meta), req.ID, req.Method, req.Params)
+	if meta.Principal != nil && meta.Principal.DataMasking && resp != nil {
+		if resp.Error == nil {
+			resp.Result = redactMaskedResult(req.Method, resp.Result)
+		} else if resp.Error.Message != "" {
+			resp.Error.Message = redactFreeformText(resp.Error.Message)
+		}
+	}
+	return resp
 }
 
 // OnInternalRequest 内部调用 RPC 方法（如服务端代码代发请求），仅携带权限分组。

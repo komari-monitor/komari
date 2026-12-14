@@ -36,10 +36,11 @@ var (
 )
 
 type APIKeyAuthResult struct {
-	ID       string
-	Name     string
-	Scopes   []string
-	IsLegacy bool
+	ID          string
+	Name        string
+	Scopes      []string
+	DataMasking bool
+	IsLegacy    bool
 }
 
 type CreateAPIKeyInput struct {
@@ -48,6 +49,7 @@ type CreateAPIKeyInput struct {
 	Description string
 	Scopes      []string
 	AllowedIPs  []string
+	DataMasking bool
 	ExpiresAt   *time.Time
 }
 
@@ -56,6 +58,7 @@ type UpdateAPIKeyInput struct {
 	Description     *string
 	Scopes          *[]string
 	AllowedIPs      *[]string
+	DataMasking     *bool
 	Enabled         *bool
 	ExpiresAt       *time.Time
 	ClearExpiration bool
@@ -335,10 +338,11 @@ func AuthenticateAPIKey(authHeader, clientIP string, recordUsage bool) (*APIKeyA
 				recordAPIKeyUsage(key.ID, clientIP, now)
 			}
 			return &APIKeyAuthResult{
-				ID:       key.ID,
-				Name:     key.Name,
-				Scopes:   []string(key.Scopes),
-				IsLegacy: key.IsLegacy,
+				ID:          key.ID,
+				Name:        key.Name,
+				Scopes:      []string(key.Scopes),
+				DataMasking: key.DataMasking,
+				IsLegacy:    key.IsLegacy,
 			}, true
 		}
 	}
@@ -432,6 +436,7 @@ func CreateAPIKey(input CreateAPIKeyInput) (*models.APIKey, string, error) {
 		KeyHash:     hash,
 		Scopes:      models.StringArray(scopes),
 		AllowedIPs:  models.StringArray(allowedIPs),
+		DataMasking: input.DataMasking,
 		Enabled:     true,
 		ExpiresAt:   expiresAt,
 	}
@@ -489,6 +494,9 @@ func UpdateAPIKey(id string, input UpdateAPIKeyInput) (*models.APIKey, error) {
 			return nil, err
 		}
 		updates["allowed_ips"] = models.StringArray(allowedIPs)
+	}
+	if input.DataMasking != nil {
+		updates["data_masking"] = *input.DataMasking
 	}
 	if input.Enabled != nil {
 		updates["enabled"] = *input.Enabled

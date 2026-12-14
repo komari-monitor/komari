@@ -194,14 +194,14 @@ func currentAgentForBrowser(id string, browser *connection.SafeConn) (*connectio
 	return session.Agent, true
 }
 
-func currentBrowserForAgent(id string, agent *connection.SafeConn) (*connection.SafeConn, bool) {
+func currentPeerForAgent(id string, agent *connection.SafeConn) (*connection.SafeConn, *HeadlessEndpoint, bool) {
 	TerminalSessionsMutex.Lock()
 	defer TerminalSessionsMutex.Unlock()
 	session := TerminalSessions[id]
 	if session == nil || session.Agent != agent {
-		return nil, false
+		return nil, nil, false
 	}
-	return session.Browser, true
+	return session.Browser, session.Headless, true
 }
 
 // terminalMaxFrameBytes caps one WebSocket message so a compromised or
@@ -276,9 +276,12 @@ func pumpAgentFrames(id string, agent *connection.SafeConn) {
 					closeSessionIfCurrent(id, agent)
 					return
 				case controlTypeHeartbeat, controlTypeMeta:
-					browser, active := currentBrowserForAgent(id, agent)
+					browser, headless, active := currentPeerForAgent(id, agent)
 					if !active {
 						return
+					}
+					if control.Type == controlTypeMeta && headless != nil {
+						headless.SetMeta(data)
 					}
 					if browser != nil {
 						if err = browser.WriteMessage(websocket.TextMessage, data); err != nil {
@@ -291,9 +294,12 @@ func pumpAgentFrames(id string, agent *connection.SafeConn) {
 				continue
 			}
 		}
-		browser, active := currentBrowserForAgent(id, agent)
+		browser, headless, active := currentPeerForAgent(id, agent)
 		if !active {
 			return
+		}
+		if headless != nil {
+			headless.AppendOutput(data)
 		}
 		if browser == nil {
 			continue

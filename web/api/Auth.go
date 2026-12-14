@@ -125,6 +125,7 @@ var publicPaths = []string{
 	"/api/admin",    // 由 RequireRole 处理
 	"/api/clients/", // 由 RequireRole 处理
 	"/api/preview/", // 预览令牌校验后放行
+	"/api/mcp",      // MCP Streamable HTTP 入口（自带 API Key 鉴权与 mcp_enabled 校验）
 }
 
 // PrivateSiteMiddleware 私有站点访问控制。

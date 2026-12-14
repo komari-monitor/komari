@@ -20,12 +20,22 @@ type ParamMeta struct {
 }
 
 type MethodMeta struct {
-	Name        string      `json:"name"`
-	Summary     string      `json:"summary,omitempty"`
-	Description string      `json:"description,omitempty"`
-	Params      []ParamMeta `json:"params,omitempty"`
-	Returns     string      `json:"returns,omitempty"`
-	Example     any         `json:"example,omitempty"`
+	Name             string      `json:"name"`
+	Summary          string      `json:"summary,omitempty"`
+	Description      string      `json:"description,omitempty"`
+	Params           []ParamMeta `json:"params,omitempty"`
+	AdditionalParams bool        `json:"additional_params,omitempty"`
+	Returns          string      `json:"returns,omitempty"`
+	Example          any         `json:"example,omitempty"`
+}
+
+// RegisteredMethod describes a non-internal registered RPC method and its
+// associated metadata and scope configuration.
+type RegisteredMethod struct {
+	Method   string
+	Meta     MethodMeta
+	HasScope bool
+	Scope    string
 }
 
 type methodEntry struct {
@@ -249,6 +259,37 @@ func listMetas(includeInternal bool) []*MethodMeta {
 	}
 	regMu.RUnlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// ListRegisteredMethods returns a sorted snapshot of all non-internal registered
+// methods with full copied metadata and scope declarations.
+func ListRegisteredMethods() []RegisteredMethod {
+	regMu.RLock()
+	out := make([]RegisteredMethod, 0, len(registry))
+	for name, e := range registry {
+		if e.handler == nil || strings.HasPrefix(name, "rpc.") {
+			continue
+		}
+		meta := MethodMeta{Name: name}
+		if e.meta != nil {
+			meta = *e.meta
+			if meta.Name == "" {
+				meta.Name = name
+			}
+			if len(e.meta.Params) > 0 {
+				meta.Params = append([]ParamMeta(nil), e.meta.Params...)
+			}
+		}
+		out = append(out, RegisteredMethod{
+			Method:   name,
+			Meta:     meta,
+			HasScope: e.hasScope,
+			Scope:    e.scope,
+		})
+	}
+	regMu.RUnlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].Method < out[j].Method })
 	return out
 }
 

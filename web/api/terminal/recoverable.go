@@ -33,14 +33,21 @@ func pruneTerminatedSessionsLocked(now time.Time) {
 }
 
 func recordTerminatedSessionLocked(id, clientUUID string) {
+	recordTerminatedSessionWithRetentionLocked(id, clientUUID, terminalSessionRetention)
+}
+
+func recordTerminatedSessionWithRetentionLocked(id, clientUUID string, retention time.Duration) {
 	if id == "" || clientUUID == "" {
 		return
+	}
+	if retention <= 0 {
+		retention = terminalSessionRetention
 	}
 	now := time.Now()
 	pruneTerminatedSessionsLocked(now)
 	terminatedSessions[id] = terminatedSessionEntry{
 		uuid:      clientUUID,
-		expiresAt: now.Add(terminalSessionRetention),
+		expiresAt: now.Add(retention),
 	}
 }
 
@@ -84,7 +91,7 @@ func ListRecoverableSessions(userUUID string, isAPIKey bool, clientUUID string) 
 	TerminalSessionsMutex.Lock()
 	items := make([]sortableSession, 0)
 	for id, session := range TerminalSessions {
-		if session == nil || session.Browser != nil {
+		if session == nil || session.Browser != nil || session.Headless != nil {
 			continue
 		}
 		if !session.cleanupDeadline.IsZero() && !session.cleanupDeadline.After(now) {
@@ -133,6 +140,7 @@ func CloseSessionsByClientUUID(clientUUID string) {
 		session *TerminalSession
 	}
 	var browsers, agents []*connection.SafeConn
+	var headlessList []*HeadlessEndpoint
 	var targets []auditTarget
 
 	TerminalSessionsMutex.Lock()
@@ -151,7 +159,10 @@ func CloseSessionsByClientUUID(clientUUID string) {
 		if session.Agent != nil {
 			agents = append(agents, session.Agent)
 		}
-		recordTerminatedSessionLocked(id, clientUUID)
+		if session.Headless != nil {
+			headlessList = append(headlessList, session.Headless)
+		}
+		recordTerminatedSessionWithRetentionLocked(id, clientUUID, session.retentionDuration())
 		delete(TerminalSessions, id)
 		targets = append(targets, auditTarget{id: id, session: session})
 	}
@@ -159,6 +170,9 @@ func CloseSessionsByClientUUID(clientUUID string) {
 
 	for _, target := range targets {
 		finalizeSessionAudit(target.id, target.session)
+	}
+	for _, headless := range headlessList {
+		headless.Close()
 	}
 	for _, browser := range browsers {
 		notifyTerminate(browser)
@@ -209,7 +223,7 @@ func TerminateRecoverableSessionsWithClientID(userUUID string, isAPIKey bool, re
 		seen[id] = struct{}{}
 
 		session := TerminalSessions[id]
-		if session == nil {
+		if session == nil || session.Headless != nil {
 			continue
 		}
 		if session.Browser != nil && (clientID == "" || session.BrowserClientID != clientID) {
@@ -231,7 +245,7 @@ func TerminateRecoverableSessionsWithClientID(userUUID string, isAPIKey bool, re
 			agents = append(agents, session.Agent)
 		}
 		if session.UUID != "" {
-			recordTerminatedSessionLocked(id, session.UUID)
+			recordTerminatedSessionWithRetentionLocked(id, session.UUID, session.retentionDuration())
 		}
 		delete(TerminalSessions, id)
 		terminated = append(terminated, id)

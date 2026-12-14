@@ -28,9 +28,14 @@ const (
 	MaxTransferChunkSize        int64 = 128 * 1024 * 1024
 	MaxUploadSize               int64 = 8 * 1024 * 1024 * 1024
 	downloadChunkSizeContextKey       = "filemanager.download_chunk_size"
-	uploadSessionTTL                  = 15 * time.Minute
-	previewTokenTTL                   = 10 * time.Minute
+	uploadSessionTTL                  = 30 * time.Minute
+	previewTokenTTL                   = 30 * time.Minute
+	minTransferTokenTTL               = 10 * time.Second
+	maxTransferTokenTTL               = 24 * time.Hour
 	maxConcurrentUploads              = 4
+	MaxRPCFileReadBytes         int64 = 1 * 1024 * 1024
+	DefaultRPCFileReadBytes     int64 = 64 * 1024
+	MaxRPCFileWriteBytes        int64 = 4 * 1024 * 1024
 )
 
 var ErrTooManyUploads = errors.New("too many concurrent uploads")
@@ -50,7 +55,19 @@ type uploadSession struct {
 type previewToken struct {
 	ClientUUID string
 	Path       string
+	Action     string
+	Actor      string
 	ExpiresAt  time.Time
+}
+
+// TransferTokenInfo describes a short-lived scoped upload or download token.
+type TransferTokenInfo struct {
+	Token      string    `json:"token"`
+	Action     string    `json:"action"`
+	ClientUUID string    `json:"uuid"`
+	Path       string    `json:"path"`
+	ExpiresIn  int       `json:"expires_in"`
+	ExpiresAt  time.Time `json:"expires_at"`
 }
 
 type downloadResponseOptions struct {
@@ -136,7 +153,16 @@ func Upload(c *gin.Context) {
 	cleanupOnce.Do(startUploadCleanup)
 
 	clientUUID := c.Param("uuid")
-	operation := c.Query("operation")
+	operation := strings.TrimSpace(c.Query("operation"))
+	if c.Request.Method == http.MethodPut || operation == "direct" {
+		targetPath := strings.TrimSpace(c.Query("path"))
+		if clientUUID == "" || targetPath == "" {
+			api.RespondError(c, http.StatusBadRequest, "uuid and path are required")
+			return
+		}
+		directUploadFile(c, clientUUID, targetPath)
+		return
+	}
 	if operation == "" {
 		operation = "init"
 	}
@@ -144,11 +170,11 @@ func Upload(c *gin.Context) {
 	case "init":
 		initRemoteUpload(c, clientUUID)
 	case "chunk":
-		uploadRemoteChunk(c, clientUUID)
+		uploadRemoteChunkForPath(c, clientUUID, "")
 	case "merge":
-		mergeRemoteUpload(c, clientUUID)
+		mergeRemoteUploadForPath(c, clientUUID, "")
 	case "cancel":
-		cancelUpload(c, clientUUID)
+		cancelUploadForPath(c, clientUUID, "")
 	default:
 		api.RespondError(c, http.StatusNotFound, "unknown upload operation")
 	}
@@ -164,16 +190,20 @@ func initRemoteUpload(c *gin.Context, clientUUID string) {
 		api.RespondError(c, http.StatusBadRequest, fmt.Sprintf("invalid request: %v", err))
 		return
 	}
-	request.Path = strings.TrimSpace(request.Path)
-	if request.Path == "" {
+	initRemoteUploadForPath(c, clientUUID, request.Path, request.Size, request.ChunkSize)
+}
+
+func initRemoteUploadForPath(c *gin.Context, clientUUID, targetPath string, size, requestedChunkSize int64) {
+	targetPath = strings.TrimSpace(targetPath)
+	if targetPath == "" {
 		api.RespondError(c, http.StatusBadRequest, "path is required")
 		return
 	}
-	if request.Size < 0 || request.Size > MaxUploadSize {
+	if size < 0 || size > MaxUploadSize {
 		api.RespondError(c, http.StatusBadRequest, fmt.Sprintf("size must be between 0 and %d bytes", MaxUploadSize))
 		return
 	}
-	chunkSize := request.ChunkSize
+	chunkSize := requestedChunkSize
 	if chunkSize == 0 {
 		chunkSize = DefaultTransferChunkSize
 	}
@@ -181,20 +211,20 @@ func initRemoteUpload(c *gin.Context, clientUUID string) {
 		api.RespondError(c, http.StatusBadRequest, fmt.Sprintf("chunk_size must be between 1 and %d bytes", MaxTransferChunkSize))
 		return
 	}
-	if request.Size == 0 {
+	if size == 0 {
 		_, err := Call(c.Request.Context(), clientUUID, "create", map[string]any{
-			"path": request.Path,
+			"path": targetPath,
 		}, CallOptions{Timeout: 60 * time.Second})
 		if err != nil {
 			respondTransferError(c, err)
 			return
 		}
-		auditFileTransfer(c, "upload", clientUUID, request.Path, 0)
+		auditFileTransfer(c, "upload", clientUUID, targetPath, 0)
 		api.RespondSuccess(c, gin.H{"complete": true, "chunk_size": chunkSize})
 		return
 	}
 
-	session, _, err := acquireUploadSession("", clientUUID, request.Path, request.Size, 0)
+	session, _, err := acquireUploadSession("", clientUUID, targetPath, size, 0)
 	if err != nil {
 		respondTransferError(c, err)
 		return
@@ -206,7 +236,7 @@ func initRemoteUpload(c *gin.Context, clientUUID string) {
 	api.RespondSuccess(c, gin.H{
 		"upload_id":        session.ID,
 		"chunk_size":       chunkSize,
-		"chunk_count":      uploadChunkCount(request.Size, chunkSize),
+		"chunk_count":      uploadChunkCount(size, chunkSize),
 		"next_offset":      0,
 		"next_chunk_index": 0,
 		"complete":         false,
@@ -214,10 +244,14 @@ func initRemoteUpload(c *gin.Context, clientUUID string) {
 }
 
 func uploadRemoteChunk(c *gin.Context, clientUUID string) {
-	uploadRemoteChunkStream(c, clientUUID)
+	uploadRemoteChunkForPath(c, clientUUID, "")
 }
 
-func uploadRemoteChunkStream(c *gin.Context, clientUUID string) {
+func uploadRemoteChunkForPath(c *gin.Context, clientUUID, requiredPath string) {
+	uploadRemoteChunkStream(c, clientUUID, requiredPath)
+}
+
+func uploadRemoteChunkStream(c *gin.Context, clientUUID, requiredPath string) {
 	uploadID := strings.TrimSpace(c.Query("upload_id"))
 	if uploadID == "" {
 		uploadID = strings.TrimSpace(c.GetHeader("X-Komari-Upload-ID"))
@@ -238,7 +272,7 @@ func uploadRemoteChunkStream(c *gin.Context, clientUUID string) {
 		return
 	}
 
-	session, _, err := acquireUploadSession(uploadID, clientUUID, "", 0, 0)
+	session, _, err := acquireUploadSession(uploadID, clientUUID, requiredPath, 0, 0)
 	if err != nil {
 		logger.Errorf("file-transfer", "upload chunk session lookup failed client=%s upload_id=%q: %v", clientUUID, uploadID, err)
 		respondTransferError(c, err)
@@ -382,6 +416,10 @@ func uploadRemoteChunkStream(c *gin.Context, clientUUID string) {
 }
 
 func mergeRemoteUpload(c *gin.Context, clientUUID string) {
+	mergeRemoteUploadForPath(c, clientUUID, "")
+}
+
+func mergeRemoteUploadForPath(c *gin.Context, clientUUID, requiredPath string) {
 	var request struct {
 		UploadID string `json:"upload_id" binding:"required"`
 	}
@@ -389,7 +427,7 @@ func mergeRemoteUpload(c *gin.Context, clientUUID string) {
 		api.RespondError(c, http.StatusBadRequest, fmt.Sprintf("invalid request: %v", err))
 		return
 	}
-	session, _, err := acquireUploadSession(request.UploadID, clientUUID, "", 0, 0)
+	session, _, err := acquireUploadSession(request.UploadID, clientUUID, requiredPath, 0, 0)
 	if err != nil {
 		respondTransferError(c, err)
 		return
@@ -442,6 +480,10 @@ func mergeRemoteUpload(c *gin.Context, clientUUID string) {
 }
 
 func cancelUpload(c *gin.Context, clientUUID string) {
+	cancelUploadForPath(c, clientUUID, "")
+}
+
+func cancelUploadForPath(c *gin.Context, clientUUID, requiredPath string) {
 	id := strings.TrimSpace(c.Query("upload_id"))
 	if id == "" {
 		// Accept the JSON form used by older web clients as well as the query
@@ -457,7 +499,7 @@ func cancelUpload(c *gin.Context, clientUUID string) {
 		api.RespondError(c, http.StatusBadRequest, "uuid and upload_id are required")
 		return
 	}
-	session, _, err := acquireUploadSession(id, clientUUID, "", 0, 0)
+	session, _, err := acquireUploadSession(id, clientUUID, requiredPath, 0, 0)
 	if err != nil {
 		respondTransferError(c, err)
 		return
@@ -682,31 +724,35 @@ func CreatePreviewToken(c *gin.Context) {
 		return
 	}
 
-	token := uuid.NewString()
-	now := time.Now()
-	previewTokenMu.Lock()
-	for id, item := range previewTokens {
-		if now.After(item.ExpiresAt) {
-			delete(previewTokens, id)
+	action := strings.TrimSpace(c.Query("action"))
+	var ttl time.Duration
+	if rawTTL := strings.TrimSpace(c.Query("ttl_seconds")); rawTTL != "" {
+		parsed, err := strconv.Atoi(rawTTL)
+		if err != nil || parsed <= 0 {
+			api.RespondError(c, http.StatusBadRequest, "ttl_seconds must be a positive integer")
+			return
 		}
+		ttl = time.Duration(parsed) * time.Second
 	}
-	previewTokens[token] = previewToken{
-		ClientUUID: clientUUID,
-		Path:       path,
-		ExpiresAt:  now.Add(previewTokenTTL),
+
+	info, err := CreateTransferToken(clientUUID, path, action, ttl, c.GetString("uuid"))
+	if err != nil {
+		api.RespondError(c, http.StatusBadRequest, err.Error())
+		return
 	}
-	previewTokenMu.Unlock()
 
 	auditlog.Log(
 		c.ClientIP(),
 		c.GetString("uuid"),
-		fmt.Sprintf("File preview token created: client=%s, path=%s, ttl=%s", auditlog.FormatClientUUID(clientUUID), path, previewTokenTTL),
+		fmt.Sprintf("File %s token created: client=%s, path=%s, ttl=%s", info.Action, auditlog.FormatClientUUID(clientUUID), path, time.Duration(info.ExpiresIn)*time.Second),
 		"info",
 	)
 
 	api.RespondSuccess(c, gin.H{
-		"token":      token,
-		"expires_in": int(previewTokenTTL.Seconds()),
+		"token":      info.Token,
+		"action":     info.Action,
+		"expires_in": info.ExpiresIn,
+		"expires_at": info.ExpiresAt,
 	})
 }
 
@@ -718,17 +764,17 @@ func PreviewDownload(c *gin.Context) {
 		return
 	}
 
-	previewTokenMu.Lock()
-	item, ok := previewTokens[token]
-	if ok && (item.ClientUUID != clientUUID || time.Now().After(item.ExpiresAt)) {
-		delete(previewTokens, token)
-		ok = false
-	}
-	previewTokenMu.Unlock()
-
+	item, ok := lookupPreviewToken(clientUUID, token)
 	if !ok {
 		api.RespondError(c, http.StatusUnauthorized, "Invalid or expired preview token")
 		return
+	}
+	if item.Action != "" && item.Action != "download" {
+		api.RespondError(c, http.StatusForbidden, "Transfer token is not authorized for download")
+		return
+	}
+	if c.GetString("uuid") == "" && item.Actor != "" {
+		c.Set("uuid", item.Actor)
 	}
 	// The token is bound to the exact path. Keeping the path out of the public
 	// URL avoids nested URL encoding issues for non-ASCII filenames.

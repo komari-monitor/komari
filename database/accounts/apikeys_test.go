@@ -179,3 +179,40 @@ func TestAPIKeyUsageTrackingAndLegacyFallback(t *testing.T) {
 		t.Fatalf("legacy auth = %+v, %v", legacyRes, ok)
 	}
 }
+
+func TestAPIKeyDataMaskingOption(t *testing.T) {
+	resetAccountsState(t)
+	user, err := CreateAccount("apikey-mask", "Strong-password1")
+	if err != nil {
+		t.Fatalf("create account: %v", err)
+	}
+	created, rawSecret, err := CreateAPIKey(CreateAPIKeyInput{
+		UserUUID:    user.UUID,
+		Name:        "AI ReadOnly",
+		Scopes:      []string{rpc.ScopeNodesRead},
+		DataMasking: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateAPIKey: %v", err)
+	}
+	if !created.DataMasking {
+		t.Fatal("expected DataMasking = true")
+	}
+	authRes, ok := AuthenticateAPIKey("Bearer "+rawSecret, "127.0.0.1", false)
+	if !ok || !authRes.DataMasking {
+		t.Fatalf("AuthenticateAPIKey DataMasking = %v, ok=%v", authRes.DataMasking, ok)
+	}
+
+	disabled := false
+	updated, err := UpdateAPIKey(created.ID, UpdateAPIKeyInput{DataMasking: &disabled})
+	if err != nil {
+		t.Fatalf("UpdateAPIKey: %v", err)
+	}
+	if updated.DataMasking {
+		t.Fatal("expected DataMasking = false after update")
+	}
+	authRes2, ok := AuthenticateAPIKey("Bearer "+rawSecret, "127.0.0.1", false)
+	if !ok || authRes2.DataMasking {
+		t.Fatalf("AuthenticateAPIKey after disable DataMasking = %v, ok=%v", authRes2.DataMasking, ok)
+	}
+}

@@ -14,7 +14,20 @@ import (
 )
 
 func init() {
-	Register("getRecords", getRecords)
+	RegisterWithGroupAndMeta("getRecords", "common", getRecords, &rpc.MethodMeta{
+		Summary: "Query historical load or ping records",
+		Params: []rpc.ParamMeta{
+			{Name: "type", Type: "string", Description: "Record type: load (default) or ping"},
+			{Name: "uuid", Type: "string", Description: "Client UUID (empty = all visible clients)"},
+			{Name: "hours", Type: "integer", Description: "Lookback hours (default 1 when start/end omitted)"},
+			{Name: "start", Type: "string", Description: "Optional RFC3339 start timestamp"},
+			{Name: "end", Type: "string", Description: "Optional RFC3339 end timestamp"},
+			{Name: "load_type", Type: "string", Description: "For type=load: cpu|gpu|ram|swap|load|temp|disk|network|process|connections|all"},
+			{Name: "task_id", Type: "integer", Description: "For type=ping: optional ping task ID (-1 or omitted for all)"},
+			{Name: "maxCount", Type: "integer", Description: "Maximum points (-1 = unlimited, default 4000)"},
+		},
+		Returns: "{ records, count, from?, to? }",
+	})
 }
 
 func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {

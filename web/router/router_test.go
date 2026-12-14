@@ -48,6 +48,7 @@ func TestAdminRoutesAreRegistered(t *testing.T) {
 		{http.MethodPost, "/api/admin/client/:uuid/remove"},
 		{http.MethodGet, "/api/admin/client/:uuid/token"},
 		{http.MethodGet, "/api/admin/client/:uuid/terminal"},
+		{http.MethodPut, "/api/admin/client/:uuid/file/upload"},
 		{http.MethodPost, "/api/admin/task/exec"},
 		{http.MethodGet, "/api/admin/task/all"},
 		{http.MethodPost, "/api/admin/plugin/enabled"},
@@ -97,6 +98,11 @@ func TestPublicRoutesAreRegistered(t *testing.T) {
 		{http.MethodGet, "/api/oauth_callback"},
 		{http.MethodGet, "/api/rpc2"},
 		{http.MethodPost, "/api/rpc2"},
+		{http.MethodGet, "/api/mcp"},
+		{http.MethodPost, "/api/mcp"},
+		{http.MethodDelete, "/api/mcp"},
+		{http.MethodPost, "/api/preview/client/:uuid/file/upload"},
+		{http.MethodPut, "/api/preview/client/:uuid/file/upload"},
 		{http.MethodPost, "/api/clients/register"},
 	}
 	for _, want := range required {

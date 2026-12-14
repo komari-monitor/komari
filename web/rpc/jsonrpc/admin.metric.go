@@ -14,11 +14,30 @@ import (
 )
 
 func init() {
-	reg("listMetricDefinitions", listMetricDefinitionsHandler, "List metric definitions and retention policies")
-	reg("updateMetricDefinition", adminUpdateMetricDefinition, "Update a metric definition")
-	reg("getMetricMigrationStatus", adminGetMetricMigrationStatus, "Get metrics store migration status (SQLite -> MySQL/PostgreSQL)")
-	reg("startMetricMigration", adminStartMetricMigration, "Start migrating metrics data from source SQLite to the current MySQL/PostgreSQL target")
-	reg("cancelMetricMigration", adminCancelMetricMigration, "Cancel the currently running metrics store migration")
+	regMeta("listMetricDefinitions", listMetricDefinitionsHandler, rpc.MethodMeta{
+		Summary: "List metric definitions and retention policies",
+		Returns: "MetricDefinition[]",
+	})
+	regMeta("updateMetricDefinition", adminUpdateMetricDefinition, rpc.MethodMeta{
+		Summary: "Update a metric definition",
+		Params: []rpc.ParamMeta{
+			{Name: "name", Type: "string", Required: true, Description: "Metric definition name"},
+			{Name: "retention_days", Type: "integer", Required: true, Description: "Retention window in days (0 deletes metric data)"},
+		},
+		Returns: "MetricDefinition",
+	})
+	regMeta("getMetricMigrationStatus", adminGetMetricMigrationStatus, rpc.MethodMeta{
+		Summary: "Get metrics store migration status (SQLite -> MySQL/PostgreSQL)",
+		Returns: "MetricMigrationStatus",
+	})
+	regMeta("startMetricMigration", adminStartMetricMigration, rpc.MethodMeta{
+		Summary: "Start migrating metrics data from source SQLite to the current MySQL/PostgreSQL target",
+		Returns: "MetricMigrationStatus",
+	})
+	regMeta("cancelMetricMigration", adminCancelMetricMigration, rpc.MethodMeta{
+		Summary: "Cancel the currently running metrics store migration",
+		Returns: "MetricMigrationStatus",
+	})
 }
 
 type metricDefinitionResponse struct {

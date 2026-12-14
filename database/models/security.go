@@ -23,6 +23,7 @@ type APIKey struct {
 	KeyHash     string      `json:"-" gorm:"type:varchar(64);uniqueIndex;not null"`
 	Scopes      StringArray `json:"scopes" gorm:"type:text"`
 	AllowedIPs  StringArray `json:"allowed_ips" gorm:"type:text"`
+	DataMasking bool        `json:"data_masking" gorm:"default:false"`
 	Enabled     bool        `json:"enabled" gorm:"default:true"`
 	ExpiresAt   *time.Time  `json:"expires_at,omitempty" gorm:"type:timestamp"`
 	LastUsedAt  *time.Time  `json:"last_used_at,omitempty" gorm:"type:timestamp"`

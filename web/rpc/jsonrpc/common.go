@@ -205,12 +205,30 @@ func init() {
 			Returns: "Record | { [uuid]: Record }",
 		},
 	)
-	Register("getMe", func(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
-		return getMe(ctx, req)
+	RegisterWithGroupAndMeta("getMe", "common",
+		func(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+			return getMe(ctx, req)
+		},
+		&rpc.MethodMeta{
+			Summary: "Get current authenticated principal or user profile",
+			Returns: "{ logged_in, username, uuid, sso_id, sso_type, 2fa_enabled }",
+		},
+	)
+	RegisterWithGroupAndMeta("getPublicInfo", "common", getPublicInfo, &rpc.MethodMeta{
+		Summary: "Get public site info and theme metadata",
+		Returns: "object",
 	})
-	Register("getPublicInfo", getPublicInfo)
-	Register("getVersion", getVersion)
-	Register("getNodeRecentStatus", getNodeRecentStatus)
+	RegisterWithGroupAndMeta("getVersion", "common", getVersion, &rpc.MethodMeta{
+		Summary: "Get server version and commit hash",
+		Returns: "{ version, hash }",
+	})
+	RegisterWithGroupAndMeta("getNodeRecentStatus", "common", getNodeRecentStatus, &rpc.MethodMeta{
+		Summary: "Get recent status buffer records for a node",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+		},
+		Returns: "{ count, records: Record[] }",
+	})
 }
 
 func getNodes(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {

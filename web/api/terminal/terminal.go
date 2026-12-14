@@ -16,10 +16,12 @@ type TerminalSession struct {
 	Browser          *connection.SafeConn
 	BrowserClientID  string
 	Agent            *connection.SafeConn
+	Headless         *HeadlessEndpoint
 	RequesterIp      string
 	CreatedAt        time.Time
 	Forwarding       bool
 	ShellIntegration *bool
+	Retention        time.Duration
 	// browserPump / agentPump 确保同一条 SafeConn 至多只启动一个读循环协程；
 	// forwardStop 在单边断线或正常结束时关闭，唤醒当前活跃的 ForwardTerminal。
 	browserPump *connection.SafeConn
@@ -130,7 +132,40 @@ var TerminalSessionsMutex = &sync.Mutex{}
 var TerminalSessions = make(map[string]*TerminalSession)
 
 // 与 v2 事件队列 TTL 对齐：意外断开后，会话在这段时间内可被重连复用。
-var terminalSessionRetention = 5 * time.Minute
+var terminalSessionRetention = 30 * time.Minute
+
+const (
+	minTerminalRetention = 10 * time.Second
+	maxTerminalRetention = 24 * time.Hour
+)
+
+func clampTerminalRetention(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	if d < minTerminalRetention {
+		return minTerminalRetention
+	}
+	if d > maxTerminalRetention {
+		return maxTerminalRetention
+	}
+	return d
+}
+
+func (s *TerminalSession) retentionDuration() time.Duration {
+	if s != nil && s.Retention > 0 {
+		return s.Retention
+	}
+	return terminalSessionRetention
+}
+
+func (s *TerminalSession) retentionSeconds() int {
+	d := s.retentionDuration()
+	if d <= 0 {
+		return 0
+	}
+	return int(d / time.Second)
+}
 
 // scheduleCleanup 在会话首次进入挂起态时安排回收定时器。
 // 已处于挂起倒计时中时不再重置截止时间，避免对端反复断线重连导致会话无限续期；
@@ -145,35 +180,39 @@ func scheduleCleanup(id string, session *TerminalSession) {
 	if session.CleanupTimer != nil {
 		session.CleanupTimer.Stop()
 	}
-	retention := terminalSessionRetention
+	retention := session.retentionDuration()
 	session.cleanupGen++
 	gen := session.cleanupGen
 	session.cleanupDeadline = time.Now().Add(retention)
 	session.CleanupTimer = time.AfterFunc(retention, func() {
 		var browser, agent *connection.SafeConn
+		var headless *HeadlessEndpoint
 
 		TerminalSessionsMutex.Lock()
 		if current, ok := TerminalSessions[id]; !ok || current != session || session.cleanupGen != gen {
 			TerminalSessionsMutex.Unlock()
 			return
 		}
-		if session.Browser != nil && session.Agent != nil {
+		if (session.Browser != nil || session.Headless != nil) && session.Agent != nil {
 			TerminalSessionsMutex.Unlock()
 			return
 		}
 		session.CleanupTimer = nil
 		session.cleanupDeadline = time.Time{}
-		browser, agent = session.Browser, session.Agent
+		browser, agent, headless = session.Browser, session.Agent, session.Headless
 		if session.auditEndReason == "" {
 			session.auditEndReason = "expired"
 		}
 		if session.UUID != "" {
-			recordTerminatedSessionLocked(id, session.UUID)
+			recordTerminatedSessionWithRetentionLocked(id, session.UUID, retention)
 		}
 		delete(TerminalSessions, id)
 		TerminalSessionsMutex.Unlock()
 
 		finalizeSessionAudit(id, session)
+		if headless != nil {
+			headless.Close()
+		}
 
 		// 等不到重连：告诉仍在线的对端这是终态，别再等了。
 		if browser != nil {
@@ -212,8 +251,10 @@ func suspendSide(id string, conn *connection.SafeConn, matchBrowser bool) {
 		return
 	}
 	var survivor *connection.SafeConn
+	var disconnectedHeadless *HeadlessEndpoint
 	clientUUID := ""
 	shellIntegration := true
+	retentionSec := 0
 	if matchBrowser {
 		session.Browser = nil
 		session.BrowserClientID = ""
@@ -221,9 +262,11 @@ func suspendSide(id string, conn *connection.SafeConn, matchBrowser bool) {
 	} else {
 		session.Agent = nil
 		survivor = session.Browser
-		if survivor != nil {
+		disconnectedHeadless = session.Headless
+		if survivor != nil || disconnectedHeadless != nil {
 			clientUUID = session.UUID
 			shellIntegration = session.shellIntegrationEnabled()
+			retentionSec = session.retentionSeconds()
 		}
 	}
 	session.Forwarding = false
@@ -232,32 +275,34 @@ func suspendSide(id string, conn *connection.SafeConn, matchBrowser bool) {
 	TerminalSessionsMutex.Unlock()
 
 	_ = conn.Close()
+	if disconnectedHeadless != nil {
+		disconnectedHeadless.markAgentDisconnected()
+	}
 	// 持全局表锁期间不写 socket：写入可能阻塞，会拖住整个会话表。controlMu
 	// 则把 abort 与后续 reattach 的 ready 串行化：若 reattach 已经先发出 ready，
 	// 这里的复核会看到被摘除槽位不再为空，旧 abort 不得后发覆盖新 ready。
-	if survivor == nil {
-		return
-	}
-	session.controlMu.Lock()
-	defer session.controlMu.Unlock()
-	TerminalSessionsMutex.Lock()
-	current := TerminalSessions[id]
-	alive := current == session
-	if alive {
-		if matchBrowser {
-			alive = current.Browser == nil && current.Agent == survivor
-		} else {
-			alive = current.Agent == nil && current.Browser == survivor
+	if survivor != nil {
+		session.controlMu.Lock()
+		defer session.controlMu.Unlock()
+		TerminalSessionsMutex.Lock()
+		current := TerminalSessions[id]
+		alive := current == session
+		if alive {
+			if matchBrowser {
+				alive = current.Browser == nil && current.Agent == survivor
+			} else {
+				alive = current.Agent == nil && current.Browser == survivor
+			}
 		}
+		TerminalSessionsMutex.Unlock()
+		if !alive {
+			return
+		}
+		notifyAbort(survivor)
 	}
-	TerminalSessionsMutex.Unlock()
-	if !alive {
-		return
-	}
-	notifyAbort(survivor)
-	// 浏览器仍在线而被控端掉线时，主动重发终端请求唤醒被控端（兼容不自动重连的旧版 Agent）。
+	// 浏览器/无头会话仍在线而被控端掉线时，主动重发终端请求唤醒被控端（兼容不自动重连的旧版 Agent）。
 	if clientUUID != "" {
-		dispatchTerminalRequest(clientUUID, id, shellIntegration)
+		dispatchTerminalRequest(clientUUID, id, shellIntegration, retentionSec)
 	}
 }
 
@@ -274,6 +319,12 @@ func sessionShellIntegrationEnabled(id string) bool {
 	return TerminalSessions[id].shellIntegrationEnabled()
 }
 
+func sessionRetentionSeconds(id string) int {
+	TerminalSessionsMutex.Lock()
+	defer TerminalSessionsMutex.Unlock()
+	return TerminalSessions[id].retentionSeconds()
+}
+
 func suspendBrowser(id string, conn *connection.SafeConn) { suspendSide(id, conn, true) }
 func suspendAgent(id string, conn *connection.SafeConn)   { suspendSide(id, conn, false) }
 
@@ -288,6 +339,7 @@ func closeSession(id string) {
 // terminate 不得误杀新世代已恢复的会话。
 func closeSessionIfCurrent(id string, conn *connection.SafeConn) {
 	var browser, agent *connection.SafeConn
+	var headless *HeadlessEndpoint
 	var closedSession *TerminalSession
 
 	TerminalSessionsMutex.Lock()
@@ -301,16 +353,19 @@ func closeSessionIfCurrent(id string, conn *connection.SafeConn) {
 			session.auditEndReason = "closed"
 		}
 		stopForwardWaitLocked(session)
-		browser, agent = session.Browser, session.Agent
+		browser, agent, headless = session.Browser, session.Agent, session.Headless
 		closedSession = session
 		if session.UUID != "" {
-			recordTerminatedSessionLocked(id, session.UUID)
+			recordTerminatedSessionWithRetentionLocked(id, session.UUID, session.retentionDuration())
 		}
 		delete(TerminalSessions, id)
 	}
 	TerminalSessionsMutex.Unlock()
 
 	finalizeSessionAudit(id, closedSession)
+	if headless != nil {
+		headless.Close()
+	}
 
 	if browser != nil {
 		notifyTerminate(browser)
@@ -323,7 +378,7 @@ func closeSessionIfCurrent(id string, conn *connection.SafeConn) {
 }
 
 func canAttachBrowserLocked(session *TerminalSession, clientUUID, userUUID string, apiKey bool, clientID string) (allowed bool, alreadyAttached bool) {
-	if session == nil || session.UUID != clientUUID || (!apiKey && (userUUID == "" || session.UserUUID != userUUID)) {
+	if session == nil || session.Headless != nil || session.UUID != clientUUID || (!apiKey && (userUUID == "" || session.UserUUID != userUUID)) {
 		return false, false
 	}
 	if session.Browser != nil && (clientID == "" || session.BrowserClientID != clientID) {
@@ -401,6 +456,7 @@ func attachAgent(id string, conn *connection.SafeConn) (*TerminalSession, bool) 
 	}
 	oldAgent := session.Agent
 	oldBrowser := session.Browser
+	headless := session.Headless
 	session.Agent = conn
 	session.Forwarding = false
 	startPump := conn != nil && session.agentPump != conn
@@ -408,7 +464,7 @@ func attachAgent(id string, conn *connection.SafeConn) (*TerminalSession, bool) 
 		session.agentPump = conn
 	}
 	stopForwardWaitLocked(session)
-	if oldBrowser != nil {
+	if oldBrowser != nil || headless != nil {
 		stopCleanup(session)
 	} else {
 		scheduleCleanup(id, session)
@@ -433,6 +489,25 @@ func attachAgent(id string, conn *connection.SafeConn) (*TerminalSession, bool) 
 			notifyReady(oldBrowser)
 		}
 		session.controlMu.Unlock()
+	} else if headless != nil {
+		session.controlMu.Lock()
+		TerminalSessionsMutex.Lock()
+		current := TerminalSessions[id]
+		stillCurrent := current == session && current.Agent == conn && current.Headless == headless
+		TerminalSessionsMutex.Unlock()
+		if stillCurrent {
+			notifyReady(conn)
+			cols, rows := headless.Dimensions()
+			if cols > 0 && rows > 0 {
+				_ = conn.WriteJSON(struct {
+					Type string `json:"type"`
+					Cols int    `json:"cols"`
+					Rows int    `json:"rows"`
+				}{Type: controlTypeResize, Cols: cols, Rows: rows})
+			}
+		}
+		session.controlMu.Unlock()
+		headless.markAgentReady()
 	}
 	return session, true
 }

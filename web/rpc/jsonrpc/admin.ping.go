@@ -20,16 +20,30 @@ func init() {
 	RegisterWithGroupAndMeta("addPingTask", rpc.RoleAdmin, adminAddPingTask, &rpc.MethodMeta{
 		Name:    "admin:addPingTask",
 		Summary: "Create a ping task",
+		Params: []rpc.ParamMeta{
+			{Name: "name", Type: "string", Required: true, Description: "Task name"},
+			{Name: "target", Type: "string", Required: true, Description: "Host/IP or URL target"},
+			{Name: "type", Type: "string", Required: true, Description: "Ping type (icmp, tcp, http)"},
+			{Name: "interval", Type: "integer", Required: true, Description: "Check interval in seconds"},
+			{Name: "clients", Type: "string[]", Description: "Assigned client UUIDs"},
+			{Name: "default_on", Type: "boolean", Description: "Assign automatically to new clients"},
+		},
 		Returns: "{ task_id: uint }",
 	})
 	RegisterWithGroupAndMeta("deletePingTask", rpc.RoleAdmin, adminDeletePingTask, &rpc.MethodMeta{
 		Name:    "admin:deletePingTask",
 		Summary: "Delete ping tasks by ids",
+		Params: []rpc.ParamMeta{
+			{Name: "id", Type: "integer[]", Required: true, Description: "Ping task IDs to delete"},
+		},
 		Returns: "null",
 	})
 	RegisterWithGroupAndMeta("editPingTask", rpc.RoleAdmin, adminEditPingTask, &rpc.MethodMeta{
 		Name:    "admin:editPingTask",
 		Summary: "Edit ping tasks",
+		Params: []rpc.ParamMeta{
+			{Name: "tasks", Type: "object[]", Required: true, Description: "Array of PingTask objects to update"},
+		},
 		Returns: "null",
 	})
 	RegisterWithGroupAndMeta("getAllPingTasks", rpc.RoleAdmin, adminGetAllPingTasks, &rpc.MethodMeta{
@@ -38,8 +52,13 @@ func init() {
 		Returns: "PingTask[]",
 	})
 	RegisterWithGroupAndMeta("orderPingTask", rpc.RoleAdmin, adminOrderPingTask, &rpc.MethodMeta{
-		Name:    "admin:orderPingTask",
-		Summary: "Reorder ping tasks (map of id->weight)",
+		Name:             "admin:orderPingTask",
+		Summary:          "Reorder ping tasks (map of id->weight)",
+		Description:      "Pass either { \"<id>\": <weight> } directly or { \"order\": { \"<id>\": <weight> } }.",
+		AdditionalParams: true,
+		Params: []rpc.ParamMeta{
+			{Name: "order", Type: "object", Description: "Optional wrapper map of task ID -> integer weight"},
+		},
 		Returns: "null",
 	})
 }
@@ -179,11 +198,17 @@ func adminGetAllPingTasks(_ context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.J
 }
 
 func adminOrderPingTask(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
-	// 参数为 { idStr: weight } 映射。
+	// 参数为 { idStr: weight } 映射（或 {"order": {idStr: weight}}）。
 	order := map[uint]int{}
 	var raw map[string]int
 	if err := req.BindParams(&raw); err != nil {
-		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid or missing request body: "+err.Error(), nil)
+		var wrapped struct {
+			Order map[string]int `json:"order"`
+		}
+		if err2 := req.BindParams(&wrapped); err2 != nil || wrapped.Order == nil {
+			return nil, rpc.MakeError(rpc.InvalidParams, "Invalid or missing request body: "+err.Error(), nil)
+		}
+		raw = wrapped.Order
 	}
 	for idStr, weight := range raw {
 		id, err := parseUintKey(idStr)

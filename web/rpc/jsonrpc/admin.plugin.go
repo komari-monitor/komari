@@ -19,26 +19,44 @@ func init() {
 	RegisterWithGroupAndMeta("setPluginEnabled", rpc.RoleAdmin, adminSetPluginEnabled, &rpc.MethodMeta{
 		Name:    "admin:setPluginEnabled",
 		Summary: "Enable or disable a plugin by short name",
+		Params: []rpc.ParamMeta{
+			{Name: "short", Type: "string", Required: true, Description: "Plugin short name"},
+			{Name: "enabled", Type: "boolean", Required: true, Description: "Desired enabled state"},
+			{Name: "approved", Type: "boolean", Description: "Approve changed plugin permissions when enabling"},
+		},
 		Returns: "null | { requires_approval: true }",
 	})
 	RegisterWithGroupAndMeta("getPluginLogs", rpc.RoleAdmin, adminGetPluginLogs, &rpc.MethodMeta{
 		Name:    "admin:getPluginLogs",
 		Summary: "Get the bounded runtime log buffer of a plugin",
+		Params: []rpc.ParamMeta{
+			{Name: "short", Type: "string", Required: true, Description: "Plugin short name"},
+		},
 		Returns: "{ logs: string }",
 	})
 	RegisterWithGroupAndMeta("deletePlugin", rpc.RoleAdmin, adminDeletePlugin, &rpc.MethodMeta{
 		Name:    "admin:deletePlugin",
 		Summary: "Delete an installed plugin and its persisted state",
+		Params: []rpc.ParamMeta{
+			{Name: "short", Type: "string", Required: true, Description: "Plugin short name"},
+		},
 		Returns: "null",
 	})
 	RegisterWithGroupAndMeta("getPluginConfiguration", rpc.RoleAdmin, adminGetPluginConfiguration, &rpc.MethodMeta{
 		Name:    "admin:getPluginConfiguration",
 		Summary: "Get a plugin's declared config items and saved values",
+		Params: []rpc.ParamMeta{
+			{Name: "short", Type: "string", Required: true, Description: "Plugin short name"},
+		},
 		Returns: "{ configuration: object, data: object }",
 	})
 	RegisterWithGroupAndMeta("setPluginConfiguration", rpc.RoleAdmin, adminSetPluginConfiguration, &rpc.MethodMeta{
 		Name:    "admin:setPluginConfiguration",
 		Summary: "Save a plugin's configuration values",
+		Params: []rpc.ParamMeta{
+			{Name: "short", Type: "string", Required: true, Description: "Plugin short name"},
+			{Name: "data", Type: "object", Description: "Configuration key-value map"},
+		},
 		Returns: "null",
 	})
 }

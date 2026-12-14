@@ -23,18 +23,54 @@ import (
 
 func init() {
 	rpc.Allow("public:*", rpc.RoleGuest)
-	regPublic("getMe", publicGetMe, "Get current user info (guest-aware)")
-	regPublic("getNodesInformation", publicGetNodesInformation, "List visible nodes (basic info)")
-	regPublic("getPublicSettings", publicGetPublicSettings, "Get public site settings")
-	regPublic("getVersion", publicGetVersion, "Get server version")
-	regPublic("getClientRecentRecords", publicGetClientRecentRecords, "Get a client's recent records")
-	regPublic("getRecordsByUUID", publicGetRecordsByUUID, "Get load records for a client")
-	regPublic("getPingRecords", publicGetPingRecords, "Get ping records")
-	regPublic("getPublicPingTasks", publicGetPublicPingTasks, "List public ping tasks")
+	regPublicMeta("getMe", publicGetMe, rpc.MethodMeta{
+		Summary: "Get current user info (guest-aware)",
+	})
+	regPublicMeta("getNodesInformation", publicGetNodesInformation, rpc.MethodMeta{
+		Summary: "List visible nodes (basic info)",
+		Returns: "Client[]",
+	})
+	regPublicMeta("getPublicSettings", publicGetPublicSettings, rpc.MethodMeta{
+		Summary: "Get public site settings",
+	})
+	regPublicMeta("getVersion", publicGetVersion, rpc.MethodMeta{
+		Summary: "Get server version",
+	})
+	regPublicMeta("getClientRecentRecords", publicGetClientRecentRecords, rpc.MethodMeta{
+		Summary: "Get a client's recent records",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+		},
+	})
+	regPublicMeta("getRecordsByUUID", publicGetRecordsByUUID, rpc.MethodMeta{
+		Summary: "Get load records for a client",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "load_type", Type: "string", Description: "cpu|gpu|ram|swap|load|temp|disk|network|process|connections|all"},
+			{Name: "hours", Type: "string", Description: "Lookback hours (default '4')"},
+		},
+	})
+	regPublicMeta("getPingRecords", publicGetPingRecords, rpc.MethodMeta{
+		Summary: "Get ping records",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Description: "Client UUID (required unless task_id set)"},
+			{Name: "task_id", Type: "string", Description: "Ping task ID"},
+			{Name: "hours", Type: "string", Description: "Lookback hours"},
+			{Name: "max_count", Type: "integer", Description: "Maximum points"},
+		},
+	})
+	regPublicMeta("getPublicPingTasks", publicGetPublicPingTasks, rpc.MethodMeta{
+		Summary: "List public ping tasks",
+	})
 }
 
 func regPublic(name string, h rpc.Handler, summary string) {
 	RegisterWithGroupAndMeta(name, "public", h, &rpc.MethodMeta{Name: "public:" + name, Summary: summary})
+}
+
+func regPublicMeta(name string, h rpc.Handler, meta rpc.MethodMeta) {
+	meta.Name = "public:" + name
+	RegisterWithGroupAndMeta(name, "public", h, &meta)
 }
 
 // isLoginFromCtx 依据 meta 判断是否为已登录管理员。

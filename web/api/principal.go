@@ -20,7 +20,7 @@ const principalContextKey = "principal"
 func IdentifyPrincipal(c *gin.Context) *rpc.Principal {
 	// 1. API Key(Authorization: Bearer <key>)
 	if keyInfo, ok := accounts.AuthenticateAPIKey(c.GetHeader("Authorization"), c.ClientIP(), true); ok {
-		return rpc.NewScopedAPIKeyPrincipal(keyInfo.ID, keyInfo.Name, keyInfo.Scopes)
+		return rpc.NewScopedAPIKeyPrincipalWithMasking(keyInfo.ID, keyInfo.Name, keyInfo.Scopes, keyInfo.DataMasking)
 	}
 
 	// 2. Session(管理员用户)

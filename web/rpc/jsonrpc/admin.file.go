@@ -2,31 +2,139 @@ package jsonrpc
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/database/clients"
+	"github.com/komari-monitor/komari/internal/config"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/filemanager"
 )
 
 func init() {
-	reg("fileList", adminFileList, "List a directory on an agent")
-	reg("fileListRoots", adminFileListRoots, "List filesystem roots exposed by an agent")
-	reg("fileStat", adminFileStat, "Read file metadata from an agent")
-	// File contents are served by the binary /file/download stream endpoint;
-	// JSON-RPC stays metadata/control-only.
-	reg("fileMkdir", adminFileMkdir, "Create a directory on an agent")
-	reg("fileDelete", adminFileDelete, "Delete a path on an agent")
-	reg("fileMove", adminFileMove, "Move or rename a path on an agent")
-	reg("fileCopy", adminFileCopy, "Copy a file on an agent")
-	reg("fileChmod", adminFileChmod, "Change file permissions on an agent")
-	reg("fileChown", adminFileChown, "Change file ownership on a Unix agent")
-	reg("fileSearch", adminFileSearch, "Search paths or file contents on an agent")
+	regMeta("fileList", adminFileList, rpc.MethodMeta{
+		Summary: "List a directory on an agent",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "path", Type: "string", Required: true, Description: "Directory path on the remote host"},
+		},
+		Returns: "{ path, entries: FileEntry[] }",
+	})
+	regMeta("fileListRoots", adminFileListRoots, rpc.MethodMeta{
+		Summary: "List filesystem roots exposed by an agent",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+		},
+		Returns: "{ roots: string[] }",
+	})
+	regMeta("fileStat", adminFileStat, rpc.MethodMeta{
+		Summary: "Read file metadata from an agent",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "path", Type: "string", Required: true, Description: "Remote file or directory path"},
+		},
+		Returns: "FileEntry",
+	})
+	regMeta("fileRead", adminFileRead, rpc.MethodMeta{
+		Summary:     "Read bounded text or binary file contents from an agent",
+		Description: "Reads up to limit bytes (default 64 KiB, max 1 MiB) from offset (use negative offset such as -4096 to tail from EOF). For large files, use admin:fileCreateTransferToken.",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "path", Type: "string", Required: true, Description: "Remote file path"},
+			{Name: "offset", Type: "integer", Description: "Byte offset (default 0; negative reads relative to EOF)"},
+			{Name: "limit", Type: "integer", Description: "Maximum bytes to read (default 65536, max 1048576)"},
+			{Name: "encoding", Type: "string", Description: "Output encoding: utf8 (default) or base64"},
+		},
+		Returns: "{ path, offset, bytes_read, total_size, eof, encoding, utf8_valid?, content }",
+	})
+	regMeta("fileWrite", adminFileWrite, rpc.MethodMeta{
+		Summary:     "Write or overwrite a small file (up to 4 MiB) on an agent",
+		Description: "Writes UTF-8 text or base64-decoded bytes up to 4 MiB to path on an agent. For larger files, use admin:fileCreateTransferToken with action=upload.",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "path", Type: "string", Required: true, Description: "Remote target file path"},
+			{Name: "content", Type: "string", Required: true, Description: "File contents (empty string creates an empty file)"},
+			{Name: "encoding", Type: "string", Description: "Input encoding: utf8 (default) or base64"},
+		},
+		Returns: "{ path, bytes_written, encoding }",
+	})
+	regMeta("fileCreateTransferToken", adminFileCreateTransferToken, rpc.MethodMeta{
+		Summary:     "Create a temporary HTTP upload or download token URL for large files",
+		Description: "Issues a scoped preview_token (default 1800s / 30m, customizable via ttl_seconds) and returns HTTP endpoints plus chunked (preferred) and direct transfer instructions.",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "path", Type: "string", Required: true, Description: "Remote file path bound to the token"},
+			{Name: "action", Type: "string", Description: "Token action: download (default) or upload"},
+			{Name: "ttl_seconds", Type: "integer", Description: "Token lifetime in seconds (default 1800, range 10..86400)"},
+		},
+		Returns: "{ token, action, uuid, path, expires_in, expires_at, url, relative_url, max_upload_bytes, recommended_chunk_size, guide }",
+	})
+	regMeta("fileMkdir", adminFileMkdir, rpc.MethodMeta{
+		Summary: "Create a directory on an agent",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "path", Type: "string", Required: true, Description: "Directory path to create"},
+			{Name: "mode", Type: "string", Description: "Optional Unix permission mode (e.g. '0755')"},
+		},
+	})
+	regMeta("fileDelete", adminFileDelete, rpc.MethodMeta{
+		Summary: "Delete a file or directory on an agent",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "path", Type: "string", Required: true, Description: "Remote path to delete"},
+		},
+	})
+	regMeta("fileMove", adminFileMove, rpc.MethodMeta{
+		Summary: "Move or rename a path on an agent",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "source", Type: "string", Required: true, Description: "Source path"},
+			{Name: "destination", Type: "string", Required: true, Description: "Destination path"},
+		},
+	})
+	regMeta("fileCopy", adminFileCopy, rpc.MethodMeta{
+		Summary: "Copy a file on an agent",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "source", Type: "string", Required: true, Description: "Source path"},
+			{Name: "destination", Type: "string", Required: true, Description: "Destination path"},
+		},
+	})
+	regMeta("fileChmod", adminFileChmod, rpc.MethodMeta{
+		Summary: "Change file permissions on an agent",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "path", Type: "string", Required: true, Description: "Remote path"},
+			{Name: "mode", Type: "string", Required: true, Description: "Octal permission mode (e.g. '0644')"},
+		},
+	})
+	regMeta("fileChown", adminFileChown, rpc.MethodMeta{
+		Summary: "Change file ownership on a Unix agent",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "path", Type: "string", Required: true, Description: "Remote path"},
+			{Name: "uid", Type: "integer", Description: "Numeric user ID"},
+			{Name: "gid", Type: "integer", Description: "Numeric group ID"},
+			{Name: "owner", Type: "string", Description: "User name"},
+			{Name: "group", Type: "string", Description: "Group name"},
+		},
+	})
+	regMeta("fileSearch", adminFileSearch, rpc.MethodMeta{
+		Summary: "Search paths or file contents on an agent",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "path", Type: "string", Required: true, Description: "Root path to search under"},
+			{Name: "query", Type: "string", Required: true, Description: "Filename or text query"},
+			{Name: "content", Type: "boolean", Description: "Search inside file contents when true"},
+		},
+	})
 }
 
 type filePathParams struct {
@@ -242,6 +350,251 @@ func callAgentFileWithOptions(ctx context.Context, uuid, operation string, args 
 		auditlog.Log(ip, actor, strings.Join(parts, ", "), "warn")
 	}
 	return result, nil
+}
+
+func adminFileRead(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	var params struct {
+		filePathParams
+		Offset   int64  `json:"offset"`
+		Limit    int64  `json:"limit"`
+		Encoding string `json:"encoding"`
+	}
+	if err := req.BindParams(&params); err != nil {
+		return nil, invalidFileParams(err)
+	}
+	if strings.TrimSpace(params.UUID) == "" {
+		return nil, rpc.MakeError(rpc.InvalidParams, "uuid is required", nil)
+	}
+	if err := requireFilePath(params.Path); err != nil {
+		return nil, err
+	}
+	encoding := strings.ToLower(strings.TrimSpace(params.Encoding))
+	if encoding == "" {
+		encoding = "utf8"
+	}
+	if encoding != "utf8" && encoding != "base64" {
+		return nil, rpc.MakeError(rpc.InvalidParams, "encoding must be utf8 or base64", nil)
+	}
+	if _, err := clients.GetClientByUUID(params.UUID); err != nil {
+		return nil, rpc.MakeError(rpc.NotFound, "client not found", nil)
+	}
+
+	data, resolvedOffset, totalSize, eof, err := filemanager.ReadFileBytes(ctx, params.UUID, params.Path, params.Offset, params.Limit)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "directory") {
+			return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
+		}
+		return nil, fileOperationError(err)
+	}
+
+	result := map[string]any{
+		"path":       params.Path,
+		"offset":     resolvedOffset,
+		"bytes_read": len(data),
+		"total_size": totalSize,
+		"eof":        eof,
+		"encoding":   encoding,
+	}
+	if encoding == "base64" {
+		result["content"] = base64.StdEncoding.EncodeToString(data)
+	} else {
+		validUTF8 := utf8.Valid(data)
+		result["utf8_valid"] = validUTF8
+		result["content"] = strings.ToValidUTF8(string(data), "\ufffd")
+	}
+	return result, nil
+}
+
+func adminFileWrite(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	var params struct {
+		filePathParams
+		Content  string `json:"content"`
+		Encoding string `json:"encoding"`
+	}
+	if err := req.BindParams(&params); err != nil {
+		return nil, invalidFileParams(err)
+	}
+	if strings.TrimSpace(params.UUID) == "" {
+		return nil, rpc.MakeError(rpc.InvalidParams, "uuid is required", nil)
+	}
+	if err := requireFilePath(params.Path); err != nil {
+		return nil, err
+	}
+	encoding := strings.ToLower(strings.TrimSpace(params.Encoding))
+	if encoding == "" {
+		encoding = "utf8"
+	}
+	var payload []byte
+	switch encoding {
+	case "utf8":
+		payload = []byte(params.Content)
+	case "base64":
+		decoded, err := base64.StdEncoding.DecodeString(params.Content)
+		if err != nil {
+			return nil, rpc.MakeError(rpc.InvalidParams, "invalid base64 content: "+err.Error(), nil)
+		}
+		payload = decoded
+	default:
+		return nil, rpc.MakeError(rpc.InvalidParams, "encoding must be utf8 or base64", nil)
+	}
+	if int64(len(payload)) > filemanager.MaxRPCFileWriteBytes {
+		return nil, rpc.MakeError(
+			rpc.InvalidParams,
+			fmt.Sprintf("content size %d exceeds %d bytes limit; use admin:fileCreateTransferToken for large uploads", len(payload), filemanager.MaxRPCFileWriteBytes),
+			nil,
+		)
+	}
+	client, err := clients.GetClientByUUID(params.UUID)
+	if err != nil {
+		return nil, rpc.MakeError(rpc.NotFound, "client not found", nil)
+	}
+	if err := filemanager.WriteFileBytes(ctx, params.UUID, params.Path, payload); err != nil {
+		return nil, fileOperationError(err)
+	}
+
+	actor, ip := auditActor(ctx)
+	auditlog.Log(ip, actor, fmt.Sprintf("File write: client=%s, path=%s, size=%d", auditlog.FormatClient(client.Name, params.UUID), params.Path, len(payload)), "warn")
+
+	return map[string]any{
+		"path":          params.Path,
+		"bytes_written": len(payload),
+		"encoding":      encoding,
+	}, nil
+}
+
+func adminFileCreateTransferToken(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	var params struct {
+		filePathParams
+		Action     string `json:"action"`
+		TTLSeconds *int   `json:"ttl_seconds"`
+	}
+	if err := req.BindParams(&params); err != nil {
+		return nil, invalidFileParams(err)
+	}
+	if strings.TrimSpace(params.UUID) == "" {
+		return nil, rpc.MakeError(rpc.InvalidParams, "uuid is required", nil)
+	}
+	if err := requireFilePath(params.Path); err != nil {
+		return nil, err
+	}
+	client, err := clients.GetClientByUUID(params.UUID)
+	if err != nil {
+		return nil, rpc.MakeError(rpc.NotFound, "client not found", nil)
+	}
+
+	var ttl time.Duration
+	if params.TTLSeconds != nil {
+		if *params.TTLSeconds <= 0 {
+			return nil, rpc.MakeError(rpc.InvalidParams, "ttl_seconds must be positive", nil)
+		}
+		ttl = time.Duration(*params.TTLSeconds) * time.Second
+	}
+
+	actor, ip := auditActor(ctx)
+	info, err := filemanager.CreateTransferToken(params.UUID, params.Path, params.Action, ttl, actor)
+	if err != nil {
+		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
+	}
+
+	endpointAction := "download"
+	if info.Action == "upload" {
+		endpointAction = "upload"
+	}
+	relativeURL := fmt.Sprintf("/api/preview/client/%s/file/%s?preview_token=%s",
+		url.PathEscape(params.UUID),
+		endpointAction,
+		url.QueryEscape(info.Token),
+	)
+	fullURL := relativeURL
+	if base := resolvePublicBaseURL(ctx); base != "" {
+		fullURL = base + relativeURL
+	}
+
+	auditlog.Log(ip, actor, fmt.Sprintf("File %s token created: client=%s, path=%s, ttl=%ds", info.Action, auditlog.FormatClient(client.Name, params.UUID), params.Path, info.ExpiresIn), "info")
+
+	return map[string]any{
+		"token":                  info.Token,
+		"action":                 info.Action,
+		"uuid":                   info.ClientUUID,
+		"path":                   info.Path,
+		"expires_in":             info.ExpiresIn,
+		"expires_at":             info.ExpiresAt,
+		"url":                    fullURL,
+		"relative_url":           relativeURL,
+		"max_upload_bytes":       filemanager.MaxUploadSize,
+		"recommended_chunk_size": filemanager.DefaultTransferChunkSize,
+		"guide":                  buildTransferGuide(info.Action, fullURL),
+	}, nil
+}
+
+func resolvePublicBaseURL(ctx context.Context) string {
+	if meta := rpc.MetaFromContext(ctx); meta != nil {
+		if origin := strings.TrimRight(strings.TrimSpace(meta.RequestOrigin), "/"); origin != "" {
+			return origin
+		}
+	}
+	domain, err := config.GetAs[string](config.ScriptDomainKey, "")
+	if err != nil {
+		return ""
+	}
+	domain = strings.TrimRight(strings.TrimSpace(domain), "/")
+	if domain == "" {
+		return ""
+	}
+	if strings.HasPrefix(domain, "http://") || strings.HasPrefix(domain, "https://") {
+		return domain
+	}
+	return "https://" + domain
+}
+
+func buildTransferGuide(action, url string) map[string]any {
+	if action == "upload" {
+		return map[string]any{
+			"preferred": "chunked",
+			"chunked": map[string]any{
+				"summary": "Recommended for large files and strict reverse proxies; uploads in resumable chunks without extra auth headers.",
+				"step_1_init": map[string]any{
+					"method": "POST",
+					"url":    url + "&operation=init",
+					"body":   map[string]any{"size": "<total_bytes>", "chunk_size": filemanager.DefaultTransferChunkSize},
+				},
+				"step_2_chunk": map[string]any{
+					"method": "POST",
+					"url":    url + "&operation=chunk&upload_id=<upload_id>&chunk_index=<0..N-1>",
+					"body":   "<raw binary slice for chunk_index>",
+				},
+				"step_3_merge": map[string]any{
+					"method": "POST",
+					"url":    url + "&operation=merge",
+					"body":   map[string]any{"upload_id": "<upload_id>"},
+				},
+				"cancel": map[string]any{
+					"method": "POST",
+					"url":    url + "&operation=cancel&upload_id=<upload_id>",
+				},
+			},
+			"direct": map[string]any{
+				"summary": "Fallback single-request streaming upload (PUT, or POST with &operation=direct).",
+				"method":  "PUT",
+				"url":     url,
+				"body":    "<raw file bytes>",
+			},
+		}
+	}
+	return map[string]any{
+		"preferred": "direct_or_range",
+		"direct": map[string]any{
+			"summary": "Download complete file with GET (or inspect headers with HEAD). No additional auth header required.",
+			"method":  "GET",
+			"url":     url,
+		},
+		"range_chunked": map[string]any{
+			"summary": "Recommended for large files or flaky links: fetch byte slices with the HTTP Range header.",
+			"method":  "GET",
+			"url":     url,
+			"headers": map[string]string{"Range": "bytes=0-1048575"},
+		},
+	}
 }
 
 func invalidFileParams(err error) *rpc.JsonRpcError {

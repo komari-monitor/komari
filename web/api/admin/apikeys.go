@@ -27,6 +27,7 @@ type apiKeyDTO struct {
 	MaskedKey   string     `json:"masked_key"`
 	Scopes      []string   `json:"scopes"`
 	AllowedIPs  []string   `json:"allowed_ips"`
+	DataMasking bool       `json:"data_masking"`
 	Enabled     bool       `json:"enabled"`
 	Status      string     `json:"status"`
 	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
@@ -63,6 +64,7 @@ func toAPIKeyDTO(k *models.APIKey) apiKeyDTO {
 		MaskedKey:   k.KeyPrefix + "••••" + k.KeyLast4,
 		Scopes:      scopes,
 		AllowedIPs:  allowedIPs,
+		DataMasking: k.DataMasking,
 		Enabled:     k.Enabled,
 		Status:      status,
 		ExpiresAt:   k.ExpiresAt,
@@ -126,6 +128,7 @@ func CreateAPIKey(c *gin.Context) {
 		Description   string   `json:"description"`
 		Scopes        []string `json:"scopes"`
 		AllowedIPs    []string `json:"allowed_ips"`
+		DataMasking   bool     `json:"data_masking"`
 		ExpiresInDays *int     `json:"expires_in_days"`
 		ExpiresAt     *string  `json:"expires_at"`
 	}
@@ -147,6 +150,7 @@ func CreateAPIKey(c *gin.Context) {
 		Description: req.Description,
 		Scopes:      req.Scopes,
 		AllowedIPs:  req.AllowedIPs,
+		DataMasking: req.DataMasking,
 		ExpiresAt:   exp,
 	})
 	if err != nil {
@@ -157,7 +161,7 @@ func CreateAPIKey(c *gin.Context) {
 	auditlog.Log(
 		c.ClientIP(),
 		userUUID,
-		fmt.Sprintf("Create API key: id=%s, name=%q, prefix=%s, scopes=%v", created.ID, created.Name, created.KeyPrefix, []string(created.Scopes)),
+		fmt.Sprintf("Create API key: id=%s, name=%q, prefix=%s, scopes=%v, data_masking=%t", created.ID, created.Name, created.KeyPrefix, []string(created.Scopes), created.DataMasking),
 		"warn",
 	)
 	api.RespondSuccessMessage(c, "API key created", gin.H{
@@ -178,6 +182,7 @@ func UpdateAPIKey(c *gin.Context) {
 		Description     *string   `json:"description"`
 		Scopes          *[]string `json:"scopes"`
 		AllowedIPs      *[]string `json:"allowed_ips"`
+		DataMasking     *bool     `json:"data_masking"`
 		Enabled         *bool     `json:"enabled"`
 		ExpiresInDays   *int      `json:"expires_in_days"`
 		ExpiresAt       *string   `json:"expires_at"`
@@ -200,6 +205,7 @@ func UpdateAPIKey(c *gin.Context) {
 	}
 
 	var normalizedScopes *[]string
+	require2FA := false
 	if req.Scopes != nil {
 		ns, err := rpc.NormalizeScopes(*req.Scopes)
 		if err != nil {
@@ -208,13 +214,19 @@ func UpdateAPIKey(c *gin.Context) {
 		}
 		normalizedScopes = &ns
 		if !slices.Equal(ns, []string(existing.Scopes)) {
-			if req.TwoFa != "" {
-				c.Set("2fa_code", req.TwoFa)
-			}
-			if _, err := api.VerifySensitive2FAWithOpts(c, api.Sensitive2FAOptions{AllowStepUp: true}); err != nil {
-				api.RespondSensitive2FAError(c, err)
-				return
-			}
+			require2FA = true
+		}
+	}
+	if req.DataMasking != nil && existing.DataMasking && !*req.DataMasking {
+		require2FA = true
+	}
+	if require2FA {
+		if req.TwoFa != "" {
+			c.Set("2fa_code", req.TwoFa)
+		}
+		if _, err := api.VerifySensitive2FAWithOpts(c, api.Sensitive2FAOptions{AllowStepUp: true}); err != nil {
+			api.RespondSensitive2FAError(c, err)
+			return
 		}
 	}
 
@@ -229,6 +241,7 @@ func UpdateAPIKey(c *gin.Context) {
 		Description:     req.Description,
 		Scopes:          normalizedScopes,
 		AllowedIPs:      req.AllowedIPs,
+		DataMasking:     req.DataMasking,
 		Enabled:         req.Enabled,
 		ExpiresAt:       exp,
 		ClearExpiration: clearExp,
@@ -248,6 +261,9 @@ func UpdateAPIKey(c *gin.Context) {
 	}
 	if existing.Enabled != updated.Enabled {
 		changes = append(changes, fmt.Sprintf("enabled: %t -> %t", existing.Enabled, updated.Enabled))
+	}
+	if existing.DataMasking != updated.DataMasking {
+		changes = append(changes, fmt.Sprintf("data_masking: %t -> %t", existing.DataMasking, updated.DataMasking))
 	}
 	if !slices.Equal([]string(existing.Scopes), []string(updated.Scopes)) {
 		changes = append(changes, fmt.Sprintf("scopes: %v -> %v", []string(existing.Scopes), []string(updated.Scopes)))

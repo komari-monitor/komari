@@ -11,6 +11,7 @@ import (
 	public_api "github.com/komari-monitor/komari/web/api/public"
 	"github.com/komari-monitor/komari/web/api/terminal"
 	"github.com/komari-monitor/komari/web/filemanager"
+	"github.com/komari-monitor/komari/web/mcp"
 	"github.com/komari-monitor/komari/web/public"
 	jsonRpc "github.com/komari-monitor/komari/web/rpc/jsonrpc"
 )
@@ -45,9 +46,11 @@ func registerPublicRoutes(r *gin.Engine) {
 	r.GET("/api/oauth_callback", public_api.OAuthCallback)
 	// 插件公开页面（visibility=public 的 iframe 页面），无需鉴权。
 	r.GET("/api/plugin/:short/*filepath", public_api.ServePluginFile)
-	// 短期文件预览令牌公开下载入口，供 Office 在线预览等服务端抓取。
+	// 短期文件预览令牌公开下载/上传入口，供 Office 在线预览或 agent/脚本大文件传输。
 	r.GET("/api/preview/client/:uuid/file/download", filemanager.PreviewDownload)
 	r.HEAD("/api/preview/client/:uuid/file/download", filemanager.PreviewDownload)
+	r.POST("/api/preview/client/:uuid/file/upload", filemanager.PreviewUpload)
+	r.PUT("/api/preview/client/:uuid/file/upload", filemanager.PreviewUpload)
 	// /api/clients 是 WebSocket 端点（客户端发 "get"/"get <uuid>" 拉取在线列表与最新上报），
 	// 非 JSON-RPC，保留为 WS handler。
 	r.GET("/api/clients", api.GetClients)
@@ -65,6 +68,11 @@ func registerPublicRoutes(r *gin.Engine) {
 	// JSON-RPC 直连入口。
 	r.GET("/api/rpc2", jsonRpc.OnRpcRequest)
 	r.POST("/api/rpc2", jsonRpc.OnRpcRequest)
+
+	// MCP (Streamable HTTP) 入口：复用 API Key 鉴权与 JSON-RPC 能力。
+	r.GET("/api/mcp", mcp.HandleHTTP)
+	r.POST("/api/mcp", mcp.HandleHTTP)
+	r.DELETE("/api/mcp", mcp.HandleHTTP)
 }
 
 // registerAgentRoutes agent（客户端）上报与拉取路由。
@@ -203,6 +211,7 @@ func registerAdminRoutes(r *gin.Engine) {
 		// network flap does not depend on the current TOTP window.
 		clientGroup.GET("/:uuid/terminal", api.RequireScope(rpc.ScopeTerminalAccess), terminal.RequestTerminal)
 		clientGroup.POST("/:uuid/file/upload", api.RequireScope(rpc.ScopeTerminalAccess), filemanager.Upload)
+		clientGroup.PUT("/:uuid/file/upload", api.RequireScope(rpc.ScopeTerminalAccess), filemanager.Upload)
 		clientGroup.GET("/:uuid/file/download", api.RequireScope(rpc.ScopeTerminalAccess), filemanager.Download)
 		clientGroup.HEAD("/:uuid/file/download", api.RequireScope(rpc.ScopeTerminalAccess), filemanager.Download)
 		clientGroup.GET("/:uuid/file/preview-token", api.RequireScope(rpc.ScopeTerminalAccess), filemanager.CreatePreviewToken)
