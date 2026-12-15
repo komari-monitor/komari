@@ -39,6 +39,9 @@ jobs:
           echo "gofmt reports $count file(s) needing formatting."
           gofmt -l . | grep -v '^web/node_modules' | head -20 || true
 
+      - name: Build default frontend
+        uses: ./.github/actions/build-frontend
+
       - name: Vet
         run: go vet ./...
 
