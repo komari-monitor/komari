@@ -688,11 +688,12 @@ func computePingLoss(latPts, lossPts []metricstore.AggregatePoint, total int, ha
 func weightedAvg(pts []metricstore.AggregatePoint, skipNeg bool) *float64 {
 	sum, count := 0.0, 0
 	for _, p := range pts {
-		if p.Count <= 0 || (skipNeg && p.Value < 0) {
+		weight := p.ValidCount()
+		if weight <= 0 || (skipNeg && p.Value < 0) {
 			continue
 		}
-		sum += p.Value * float64(p.Count)
-		count += p.Count
+		sum += p.Value * float64(weight)
+		count += weight
 	}
 	if count == 0 {
 		return nil
