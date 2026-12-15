@@ -7,7 +7,10 @@ import (
 
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
+	"github.com/komari-monitor/komari/internal/config"
 	"github.com/komari-monitor/komari/pkg/rpc"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
 )
 
 func testAuditContext(ip, userUUID string) context.Context {
@@ -105,6 +108,26 @@ func TestClientLifecycleAuditLogsIncludeNameAndChanges(t *testing.T) {
 }
 
 func TestSettingsAndDBExecAuditLogsRetainContextAndRedactSecrets(t *testing.T) {
+	// TestMain shares a database across runs. Give this test a fresh settings
+	// store so repeated writes still exercise the change and redaction paths.
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	shared := dbcore.GetDBInstance()
+	t.Cleanup(func() {
+		config.SetDb(shared)
+		if err := sqlDB.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	config.SetDb(db)
+
 	ctx := testAuditContext("192.0.2.11", "actor-admin-2")
 
 	if _, rpcErr := adminEditSettings(ctx, &rpc.JsonRpcRequest{
