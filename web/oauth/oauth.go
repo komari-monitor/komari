@@ -18,7 +18,10 @@ var (
 	once            = sync.Once{}
 )
 
-const removedCloudflareAccessProvider = "CloudflareAccess"
+var removedOAuthProviders = []string{
+	"CloudflareAccess",
+	"qq",
+}
 
 func CurrentProvider() factory.IOidcProvider {
 	mu.Lock()
@@ -103,14 +106,18 @@ func Initialize() error {
 }
 
 func cleanupRemovedProviders() {
-	if err := database.DeleteOidcConfigByName(removedCloudflareAccessProvider); err != nil {
-		logger.Errorf("oauth", "Failed to delete removed OIDC provider %s: %v", removedCloudflareAccessProvider, err)
-	}
-
 	cfg, _ := config.GetAs[string](config.OAuthProviderKey, "github")
-	if cfg == removedCloudflareAccessProvider {
-		if err := config.Set(config.OAuthProviderKey, "github"); err != nil {
-			logger.Errorf("oauth", "Failed to reset removed OIDC provider %s: %v", removedCloudflareAccessProvider, err)
+	for _, removed := range removedOAuthProviders {
+		if err := database.DeleteOidcConfigByName(removed); err != nil {
+			logger.Errorf("oauth", "Failed to delete removed OIDC provider %s: %v", removed, err)
+		}
+		if cfg == removed {
+			if err := config.Set(config.OAuthProviderKey, "github"); err != nil {
+				logger.Errorf("oauth", "Failed to reset removed OIDC provider %s: %v", removed, err)
+			}
+			if err := config.Set(config.OAuthEnabledKey, false); err != nil {
+				logger.Errorf("oauth", "Failed to disable OAuth after removing provider %s: %v", removed, err)
+			}
 		}
 	}
 }

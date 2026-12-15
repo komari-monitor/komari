@@ -128,7 +128,7 @@ func CreateAPIKey(c *gin.Context) {
 		Description   string   `json:"description"`
 		Scopes        []string `json:"scopes"`
 		AllowedIPs    []string `json:"allowed_ips"`
-		DataMasking   bool     `json:"data_masking"`
+		DataMasking   *bool    `json:"data_masking"`
 		ExpiresInDays *int     `json:"expires_in_days"`
 		ExpiresAt     *string  `json:"expires_at"`
 	}

@@ -264,6 +264,9 @@ func handleToolCall(c *gin.Context, meta *rpc.ContextMeta, id any, rawParams jso
 		return rpc.ErrorResponse(id, rpc.InvalidParams, "unknown tool: "+params.Name, nil)
 	}
 	if !rpc.CheckPrincipal(meta.Principal, method) {
+		if rpc.IsUserSessionOnly(method) {
+			return rpc.ErrorResponse(id, rpc.PermissionDenied, fmt.Sprintf("This operation requires an interactive user session (%s)", method), nil)
+		}
 		reqScope := rpc.RequiredScope(method)
 		if reqScope != "" {
 			return rpc.ErrorResponse(id, rpc.PermissionDenied, fmt.Sprintf("API key lacks required scope %q for %s", reqScope, method), nil)

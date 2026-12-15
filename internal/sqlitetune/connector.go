@@ -57,6 +57,78 @@ func Open(dsn string, options Options) (*sql.DB, error) {
 	return sql.OpenDB(&connector{driver: driver, dsn: dsn}), nil
 }
 
+const sqliteRecursiveAction = 33 // SQLITE_RECURSIVE (WITH RECURSIVE CTEs)
+
+func readOnlySQLiteAuthorizer(op int, _, _, _ string) int {
+	switch op {
+	case sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqliteRecursiveAction:
+		return sqlite3.SQLITE_OK
+	default:
+		return sqlite3.SQLITE_DENY
+	}
+}
+
+// OpenReadOnly returns a database/sql pool whose SQLite connections enforce
+// PRAGMA query_only = ON and a read-only SQLite authorizer on every physical
+// connection without issuing write-mode PRAGMAs.
+func OpenReadOnly(dsn string, busyTimeout time.Duration) (*sql.DB, error) {
+	if busyTimeout < 0 {
+		return nil, fmt.Errorf("sqlite tune: busy timeout cannot be negative")
+	}
+	driver := &sqlite3.SQLiteDriver{
+		ConnectHook: func(conn *sqlite3.SQLiteConn) error {
+			if _, err := conn.Exec("PRAGMA query_only = ON", nil); err != nil {
+				return fmt.Errorf("sqlite tune: apply query_only: %w", err)
+			}
+			if busyTimeout > 0 {
+				pragma := fmt.Sprintf("PRAGMA busy_timeout = %d", durationMillis(busyTimeout))
+				if _, err := conn.Exec(pragma, nil); err != nil {
+					return fmt.Errorf("sqlite tune: apply %q: %w", pragma, err)
+				}
+			}
+			conn.RegisterAuthorizer(readOnlySQLiteAuthorizer)
+			return nil
+		},
+	}
+	return sql.OpenDB(&connector{driver: driver, dsn: dsn}), nil
+}
+
+// QueryReadOnlyContext executes a query on a pinned connection from db with
+// both PRAGMA query_only = ON and a read-only SQLite authorizer active for
+// the lifetime of the returned rows. Callers must close rows before calling release.
+func QueryReadOnlyContext(ctx context.Context, db *sql.DB, statement string, args ...any) (*sql.Rows, func(), error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := conn.ExecContext(ctx, "PRAGMA query_only = ON"); err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	setAuthorizer := func(cb func(int, string, string, string) int) {
+		_ = conn.Raw(func(driverConn any) error {
+			if sc, ok := driverConn.(*sqlite3.SQLiteConn); ok {
+				sc.RegisterAuthorizer(cb)
+			}
+			return nil
+		})
+	}
+	setAuthorizer(readOnlySQLiteAuthorizer)
+
+	cleanup := func() {
+		setAuthorizer(nil)
+		_, _ = conn.ExecContext(context.Background(), "PRAGMA query_only = OFF")
+		_ = conn.Close()
+	}
+
+	rows, err := conn.QueryContext(ctx, statement, args...)
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	return rows, cleanup, nil
+}
+
 // Apply configures one physical connection from a caller-owned pool. Future
 // connections in that pool remain the caller's responsibility; use Open when
 // this package owns the pool and every physical connection must be configured.

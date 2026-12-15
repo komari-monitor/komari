@@ -168,19 +168,17 @@ func TestMCPScopeFilteringMaskingAndToolCalls(t *testing.T) {
 	}
 
 	_, secretReadMasked, err := accounts.CreateAPIKey(accounts.CreateAPIKeyInput{
-		UserUUID:    user.UUID,
-		Name:        "Masked ReadOnly",
-		Scopes:      []string{rpc.ScopeNodesRead},
-		DataMasking: true,
+		UserUUID: user.UUID,
+		Name:     "Masked ReadOnly",
+		Scopes:   []string{rpc.ScopeNodesRead},
 	})
 	if err != nil {
 		t.Fatalf("create masked key: %v", err)
 	}
 	_, secretTerminalMasked, err := accounts.CreateAPIKey(accounts.CreateAPIKeyInput{
-		UserUUID:    user.UUID,
-		Name:        "Masked Terminal",
-		Scopes:      []string{rpc.ScopeTerminalAccess, rpc.ScopeNodesRead, rpc.ScopeNotificationsWrite},
-		DataMasking: true,
+		UserUUID: user.UUID,
+		Name:     "Masked Terminal",
+		Scopes:   []string{rpc.ScopeTerminalAccess, rpc.ScopeNodesRead, rpc.ScopeNotificationsWrite},
 	})
 	if err != nil {
 		t.Fatalf("create terminal key: %v", err)
@@ -292,19 +290,76 @@ func TestMCPScopeFilteringMaskingAndToolCalls(t *testing.T) {
 		t.Fatalf("admin_editOfflineNotification failed: %d %s", wOff.Code, wOff.Body.String())
 	}
 
-	// system:read + data_masking=true must redact live admin session tokens on admin_getSessions.
-	if err := dbcore.GetDBInstance().Create(&models.Session{
-		UUID:    user.UUID,
-		Session: "super-secret-admin-session-cookie-xyz",
-		Ip:      "198.51.100.77",
-	}).Error; err != nil {
-		t.Fatalf("insert test session: %v", err)
+	// DB inspection/execution methods are interactive-user-only and must never be
+	// exposed to or callable by API keys (including ScopeFullAdmin "*") over MCP.
+	_, secretFullAll, err := accounts.CreateAPIKey(accounts.CreateAPIKeyInput{
+		UserUUID: user.UUID,
+		Name:     "Full Admin MCP",
+		Scopes:   []string{rpc.ScopeFullAdmin},
+	})
+	if err != nil {
+		t.Fatalf("create full key: %v", err)
 	}
-	_, secretSysMasked, err := accounts.CreateAPIKey(accounts.CreateAPIKeyInput{
+	wFullList := callMCP(r, http.MethodPost, secretFullAll, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      51,
+		"method":  "tools/list",
+	})
+	if wFullList.Code != http.StatusOK {
+		t.Fatalf("full tools/list failed: %d %s", wFullList.Code, wFullList.Body.String())
+	}
+	for _, forbiddenTool := range []string{"admin_dbQuery", "admin_dbExec", "admin_dbTables"} {
+		if strings.Contains(wFullList.Body.String(), `"`+forbiddenTool+`"`) {
+			t.Fatalf("interactive-only tool %s must not appear in MCP tools/list", forbiddenTool)
+		}
+		wCallForbidden := callMCP(r, http.MethodPost, secretFullAll, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      52,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": forbiddenTool, "arguments": map[string]any{"database": "main", "sql": "SELECT 1"}},
+		})
+		if !strings.Contains(wCallForbidden.Body.String(), "interactive user session") {
+			t.Fatalf("expected interactive user session rejection for %s, got: %s", forbiddenTool, wCallForbidden.Body.String())
+		}
+	}
+
+	// admin_getSessions must never leak raw session cookies (even when data_masking=false),
+	// and under data_masking=true must also redact the opaque session ID and IP.
+	rawSessionCookie, err := accounts.CreateSession(user.UUID, 3600, "test-ua", "198.51.100.77", "password")
+	if err != nil {
+		t.Fatalf("create test session: %v", err)
+	}
+	unmaskedFlag := false
+	_, secretSysUnmasked, err := accounts.CreateAPIKey(accounts.CreateAPIKeyInput{
 		UserUUID:    user.UUID,
-		Name:        "Masked System Read",
+		Name:        "Unmasked System Read",
 		Scopes:      []string{rpc.ScopeSystemRead},
-		DataMasking: true,
+		DataMasking: &unmaskedFlag,
+	})
+	if err != nil {
+		t.Fatalf("create unmasked system:read key: %v", err)
+	}
+	wSessUnmasked := callMCP(r, http.MethodPost, secretSysUnmasked, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      60,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "admin_getSessions", "arguments": map[string]any{}},
+	})
+	bodySessUnmasked := wSessUnmasked.Body.String()
+	if wSessUnmasked.Code != http.StatusOK {
+		t.Fatalf("admin_getSessions unmasked failed: %d %s", wSessUnmasked.Code, bodySessUnmasked)
+	}
+	if strings.Contains(bodySessUnmasked, rawSessionCookie) || strings.Contains(bodySessUnmasked, accounts.HashSessionToken(rawSessionCookie)) {
+		t.Fatalf("admin_getSessions leaked raw session cookie or DB hash: %s", bodySessUnmasked)
+	}
+	if !strings.Contains(bodySessUnmasked, accounts.SessionPublicID(rawSessionCookie)) {
+		t.Fatalf("expected opaque public session ID in unmasked admin_getSessions: %s", bodySessUnmasked)
+	}
+
+	_, secretSysMasked, err := accounts.CreateAPIKey(accounts.CreateAPIKeyInput{
+		UserUUID: user.UUID,
+		Name:     "Masked System Read",
+		Scopes:   []string{rpc.ScopeSystemRead},
 	})
 	if err != nil {
 		t.Fatalf("create system:read key: %v", err)
@@ -319,7 +374,7 @@ func TestMCPScopeFilteringMaskingAndToolCalls(t *testing.T) {
 	if wSess.Code != http.StatusOK {
 		t.Fatalf("admin_getSessions failed: %d %s", wSess.Code, bodySess)
 	}
-	if strings.Contains(bodySess, "super-secret-admin-session-cookie-xyz") || strings.Contains(bodySess, "198.51.100.77") {
+	if strings.Contains(bodySess, rawSessionCookie) || strings.Contains(bodySess, "198.51.100.77") {
 		t.Fatalf("admin_getSessions leaked session cookie or IP under data_masking=true: %s", bodySess)
 	}
 	if !strings.Contains(bodySess, "[REDACTED]") || !strings.Contains(bodySess, "198.*.*.*") {

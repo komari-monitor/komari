@@ -49,7 +49,7 @@ type CreateAPIKeyInput struct {
 	Description string
 	Scopes      []string
 	AllowedIPs  []string
-	DataMasking bool
+	DataMasking *bool
 	ExpiresAt   *time.Time
 }
 
@@ -425,6 +425,11 @@ func CreateAPIKey(input CreateAPIKeyInput) (*models.APIKey, string, error) {
 		expiresAt = &exp
 	}
 
+	dataMasking := true
+	if input.DataMasking != nil {
+		dataMasking = *input.DataMasking
+	}
+
 	raw, prefix, last4, hash := GenerateAPIKeySecret()
 	record := models.APIKey{
 		ID:          uuid.New().String(),
@@ -436,7 +441,7 @@ func CreateAPIKey(input CreateAPIKeyInput) (*models.APIKey, string, error) {
 		KeyHash:     hash,
 		Scopes:      models.StringArray(scopes),
 		AllowedIPs:  models.StringArray(allowedIPs),
-		DataMasking: input.DataMasking,
+		DataMasking: dataMasking,
 		Enabled:     true,
 		ExpiresAt:   expiresAt,
 	}

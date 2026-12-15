@@ -69,6 +69,8 @@ func TestAdminRoutesAreRegistered(t *testing.T) {
 		{http.MethodPatch, "/api/admin/api-keys/:id"},
 		{http.MethodPost, "/api/admin/api-keys/:id/rotate"},
 		{http.MethodDelete, "/api/admin/api-keys/:id"},
+		{http.MethodPost, "/api/admin/oauth2/bind"},
+		{http.MethodPost, "/api/admin/oauth2/unbind"},
 		{http.MethodPost, "/api/admin/session/remove/all"},
 		{http.MethodGet, "/api/admin/download/backup"},
 	}
@@ -76,6 +78,9 @@ func TestAdminRoutesAreRegistered(t *testing.T) {
 		if !routes[want] {
 			t.Errorf("missing admin route %s %s", want.method, want.path)
 		}
+	}
+	if routes[routeKey{http.MethodGet, "/api/admin/oauth2/bind"}] {
+		t.Errorf("GET /api/admin/oauth2/bind must not be registered (CSRF vulnerability)")
 	}
 }
 
@@ -96,6 +101,9 @@ func TestPublicRoutesAreRegistered(t *testing.T) {
 		{http.MethodGet, "/api/version"},
 		{http.MethodGet, "/api/oauth"},
 		{http.MethodGet, "/api/oauth_callback"},
+		{http.MethodGet, "/api/oauth/2fa/status"},
+		{http.MethodPost, "/api/oauth/2fa"},
+		{http.MethodDelete, "/api/oauth/2fa"},
 		{http.MethodGet, "/api/rpc2"},
 		{http.MethodPost, "/api/rpc2"},
 		{http.MethodGet, "/api/mcp"},

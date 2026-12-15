@@ -37,9 +37,9 @@ func init() {
 	})
 	RegisterWithGroupAndMeta("deleteSession", rpc.RoleAdmin, adminDeleteSession, &rpc.MethodMeta{
 		Name:    "admin:deleteSession",
-		Summary: "Delete a session by token",
+		Summary: "Delete a session by public session ID",
 		Params: []rpc.ParamMeta{
-			{Name: "session", Type: "string", Required: true, Description: "Session token to delete"},
+			{Name: "session", Type: "string", Required: true, Description: "Opaque session identifier returned by admin:getSessions"},
 		},
 		Returns: "null",
 	})
@@ -83,13 +83,13 @@ func init() {
 }
 
 func adminGetSessions(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
-	ss, err := accounts.GetAllSessions()
+	ss, err := accounts.GetAllSessionInfos()
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to retrieve sessions: "+err.Error(), nil)
 	}
 	current := ""
-	if meta := rpc.MetaFromContext(ctx); meta != nil {
-		current = meta.SessionToken
+	if meta := rpc.MetaFromContext(ctx); meta != nil && meta.SessionToken != "" {
+		current = accounts.SessionPublicID(meta.SessionToken)
 	}
 	return map[string]any{"current": current, "data": ss}, nil
 }
@@ -97,19 +97,29 @@ func adminGetSessions(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.Jso
 func adminDeleteSession(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var params struct {
 		Session string `json:"session"`
+		ID      string `json:"id"`
 	}
 	req.BindParams(&params)
-	if params.Session == "" {
+	identifier := strings.TrimSpace(params.Session)
+	if identifier == "" {
+		identifier = strings.TrimSpace(params.ID)
+	}
+	if identifier == "" {
 		return nil, rpc.MakeError(rpc.InvalidParams, "session is required", nil)
 	}
-	var existing models.Session
-	found := dbcore.GetDBInstance().Where("session = ?", params.Session).Limit(1).Find(&existing).RowsAffected > 0
-	if err := accounts.DeleteSession(params.Session); err != nil {
+	existing, found, err := accounts.DeleteSessionByIdentifier(identifier)
+	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to delete session: "+err.Error(), nil)
 	}
 	actor, ip := auditActor(ctx)
-	parts := []string{"Delete session: session=" + auditlog.MaskToken(params.Session)}
-	if found {
+	displayID := identifier
+	if found && existing != nil {
+		displayID = accounts.SessionPublicIDFromHash(existing.Session)
+	} else {
+		displayID = auditlog.MaskToken(identifier)
+	}
+	parts := []string{"Delete session: session=" + displayID}
+	if found && existing != nil {
 		if userLabel := auditlog.FormatUserUUID(existing.UUID); userLabel != "" {
 			parts = append(parts, "user="+userLabel)
 		}

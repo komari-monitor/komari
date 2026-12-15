@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -306,5 +308,107 @@ func TestPreviewUploadEnforcesTokenActionAndPath(t *testing.T) {
 	CreatePreviewToken(c4)
 	if rec4.Code != http.StatusBadRequest {
 		t.Fatalf("CreatePreviewToken ttl_seconds=0 returned status %d, want 400", rec4.Code)
+	}
+}
+
+func TestUploadIDPathTraversalRejectedAndCannotDeleteJSON(t *testing.T) {
+	resetUploadSessionsForTest()
+	resetPreviewTokensForTest()
+	t.Cleanup(resetUploadSessionsForTest)
+	t.Cleanup(resetPreviewTokensForTest)
+	gin.SetMode(gin.TestMode)
+
+	// Isolate working directory so relative data/.uploading lives inside t.TempDir().
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	tmpDir := t.TempDir()
+	if err := os.Chdir(tmpDir); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chdir(origWD)
+	})
+
+	// Create a sensitive JSON file outside data/.uploading (no expires_at field).
+	victimPath := filepath.Join(tmpDir, "data", "victim-config.json")
+	if err := os.MkdirAll(filepath.Dir(victimPath), 0755); err != nil {
+		t.Fatalf("mkdir data: %v", err)
+	}
+	if err := os.WriteFile(victimPath, []byte(`{"name":"do-not-delete"}`), 0600); err != nil {
+		t.Fatalf("write victim json: %v", err)
+	}
+
+	traversalIDs := []string{
+		"/../../victim-config",
+		"../../victim-config",
+		"../victim-config",
+		"not-a-uuid",
+		"00000000-0000-0000-0000-000000000000/../../victim-config",
+		"URN:UUID:550e8400-e29b-41d4-a716-446655440000",
+	}
+	for _, badID := range traversalIDs {
+		if _, err := uploadSessionPath(badID); err == nil {
+			t.Fatalf("uploadSessionPath(%q) unexpectedly succeeded", badID)
+		}
+		if _, err := loadUploadSession(badID); !errors.Is(err, ErrUnknownToken) {
+			t.Fatalf("loadUploadSession(%q) err = %v, want ErrUnknownToken", badID, err)
+		}
+		removeUploadSessionState(badID)
+		if _, _, err := acquireUploadSession(badID, "node-1", "/tmp/a", 0, 0); !errors.Is(err, ErrUnknownToken) {
+			t.Fatalf("acquireUploadSession(%q) err = %v, want ErrUnknownToken", badID, err)
+		}
+	}
+
+	// Also verify HTTP handlers (admin Upload and scoped PreviewUpload) return 400 and never delete victimPath.
+	upToken, err := CreateTransferToken("node-1", "/tmp/target.bin", "upload", 0, "user-1")
+	if err != nil {
+		t.Fatalf("CreateTransferToken: %v", err)
+	}
+	httpCases := []struct {
+		name    string
+		handler func(*gin.Context)
+		url     string
+		body    string
+	}{
+		{
+			name:    "admin chunk traversal",
+			handler: Upload,
+			url:     "/api/admin/client/node-1/file/upload?operation=chunk&chunk_index=0&upload_id=/../../victim-config",
+		},
+		{
+			name:    "admin merge traversal",
+			handler: Upload,
+			url:     "/api/admin/client/node-1/file/upload?operation=merge",
+			body:    `{"upload_id":"/../../victim-config"}`,
+		},
+		{
+			name:    "admin cancel traversal",
+			handler: Upload,
+			url:     "/api/admin/client/node-1/file/upload?operation=cancel&upload_id=/../../victim-config",
+		},
+		{
+			name:    "preview upload cancel traversal",
+			handler: PreviewUpload,
+			url:     "/api/preview/client/node-1/file/upload?preview_token=" + upToken.Token + "&operation=cancel&upload_id=/../../victim-config",
+		},
+	}
+	for _, tc := range httpCases {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Params = gin.Params{{Key: "uuid", Value: "node-1"}}
+		c.Request = httptest.NewRequest(http.MethodPost, tc.url, strings.NewReader(tc.body))
+		if tc.body != "" {
+			c.Request.Header.Set("Content-Type", "application/json")
+		}
+		tc.handler(c)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s returned status %d (%s), want 400", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	if _, err := os.Stat(victimPath); err != nil {
+		t.Fatalf("victim JSON file was removed or altered: %v", err)
 	}
 }

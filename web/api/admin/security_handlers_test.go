@@ -405,10 +405,9 @@ func TestAPIKeyDataMaskingUpdateRequires2FA(t *testing.T) {
 		t.Fatalf("Confirm2FASetup: %v", err)
 	}
 	created, _, err := accounts.CreateAPIKey(accounts.CreateAPIKeyInput{
-		UserUUID:    user.UUID,
-		Name:        "Masked Key",
-		Scopes:      []string{rpc.ScopeNodesRead},
-		DataMasking: true,
+		UserUUID: user.UUID,
+		Name:     "Masked Key",
+		Scopes:   []string{rpc.ScopeNodesRead},
 	})
 	if err != nil || !created.DataMasking {
 		t.Fatalf("CreateAPIKey masked failed: %v, data_masking=%v", err, created.DataMasking)

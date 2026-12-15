@@ -145,8 +145,35 @@ type persistedUploadSession struct {
 	ExpiresAt  time.Time `json:"expires_at"`
 }
 
-func uploadSessionPath(id string) string {
-	return filepath.Join("data", ".uploading", ".komari-upload-"+id+".json")
+func uploadSessionDir() string {
+	return filepath.Join("data", ".uploading")
+}
+
+func validUploadSessionID(id string) bool {
+	if id == "" {
+		return false
+	}
+	parsed, err := uuid.Parse(id)
+	return err == nil && parsed.String() == id
+}
+
+func uploadSessionPath(id string) (string, error) {
+	if !validUploadSessionID(id) {
+		return "", ErrUnknownToken
+	}
+	baseDir, err := filepath.Abs(uploadSessionDir())
+	if err != nil {
+		return "", err
+	}
+	candidate, err := filepath.Abs(filepath.Join(baseDir, ".komari-upload-"+id+".json"))
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(baseDir, candidate)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || strings.ContainsAny(rel, `/\`) {
+		return "", ErrUnknownToken
+	}
+	return candidate, nil
 }
 
 func Upload(c *gin.Context) {
@@ -269,6 +296,11 @@ func uploadRemoteChunkStream(c *gin.Context, clientUUID, requiredPath string) {
 	if uploadID == "" {
 		logger.Warnf("file-transfer", "upload chunk missing upload_id client=%s", clientUUID)
 		api.RespondError(c, http.StatusBadRequest, "upload_id is required")
+		return
+	}
+	if !validUploadSessionID(uploadID) {
+		logger.Warnf("file-transfer", "upload chunk has invalid upload_id client=%s upload_id=%q", clientUUID, uploadID)
+		api.RespondError(c, http.StatusBadRequest, "invalid upload_id")
 		return
 	}
 
@@ -427,6 +459,11 @@ func mergeRemoteUploadForPath(c *gin.Context, clientUUID, requiredPath string) {
 		api.RespondError(c, http.StatusBadRequest, fmt.Sprintf("invalid request: %v", err))
 		return
 	}
+	request.UploadID = strings.TrimSpace(request.UploadID)
+	if !validUploadSessionID(request.UploadID) {
+		api.RespondError(c, http.StatusBadRequest, "invalid upload_id")
+		return
+	}
 	session, _, err := acquireUploadSession(request.UploadID, clientUUID, requiredPath, 0, 0)
 	if err != nil {
 		respondTransferError(c, err)
@@ -497,6 +534,10 @@ func cancelUploadForPath(c *gin.Context, clientUUID, requiredPath string) {
 	}
 	if clientUUID == "" || id == "" {
 		api.RespondError(c, http.StatusBadRequest, "uuid and upload_id are required")
+		return
+	}
+	if !validUploadSessionID(id) {
+		api.RespondError(c, http.StatusBadRequest, "invalid upload_id")
 		return
 	}
 	session, _, err := acquireUploadSession(id, clientUUID, requiredPath, 0, 0)
@@ -856,6 +897,10 @@ func acquireUploadSession(id, clientUUID, path string, size, offset int64) (*upl
 		return session, true, nil
 	}
 
+	if !validUploadSessionID(id) {
+		return nil, false, ErrUnknownToken
+	}
+
 	uploadMu.Lock()
 	session := uploadSessions[id]
 	uploadMu.Unlock()
@@ -895,15 +940,19 @@ func acquireUploadSession(id, clientUUID, path string, size, offset int64) (*upl
 }
 
 func loadUploadSession(id string) (*persistedUploadSession, error) {
-	if id == "" {
+	path, err := uploadSessionPath(id)
+	if err != nil {
 		return nil, ErrUnknownToken
 	}
-	data, err := os.ReadFile(uploadSessionPath(id))
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, ErrUnknownToken
 	}
 	var restored persistedUploadSession
 	if err := json.Unmarshal(data, &restored); err != nil {
+		return nil, ErrUnknownToken
+	}
+	if restored.ID != id {
 		return nil, ErrUnknownToken
 	}
 	if time.Now().After(restored.ExpiresAt) {
@@ -980,7 +1029,10 @@ func saveUploadSession(session *uploadSession) {
 	if err != nil {
 		return
 	}
-	path := uploadSessionPath(session.ID)
+	path, err := uploadSessionPath(session.ID)
+	if err != nil {
+		return
+	}
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		return
 	}
@@ -988,10 +1040,11 @@ func saveUploadSession(session *uploadSession) {
 }
 
 func removeUploadSessionState(id string) {
-	if id == "" {
+	path, err := uploadSessionPath(id)
+	if err != nil {
 		return
 	}
-	_ = os.Remove(uploadSessionPath(id))
+	_ = os.Remove(path)
 }
 
 func startUploadCleanup() {
@@ -1015,7 +1068,7 @@ func startUploadCleanup() {
 }
 
 func ensureUploadSessionDirectory() {
-	_ = os.MkdirAll(filepath.Dir(uploadSessionPath("x")), 0755)
+	_ = os.MkdirAll(uploadSessionDir(), 0755)
 }
 
 func restoreUploadSession(id string) *uploadSession {

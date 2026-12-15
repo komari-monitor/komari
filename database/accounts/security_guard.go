@@ -304,9 +304,20 @@ var (
 	stepUpGrants = map[string]stepUpGrant{}
 )
 
+func stepUpSessionKey(sessionToken string) string {
+	if sessionToken == "" {
+		return ""
+	}
+	if IsHashedSessionToken(sessionToken) {
+		return sessionToken
+	}
+	return HashSessionToken(sessionToken)
+}
+
 // GrantStepUp records a temporary elevated 2FA verification window bound to sessionToken, userUUID, and clientIP.
 func GrantStepUp(sessionToken, userUUID, clientIP string) time.Time {
-	if sessionToken == "" || userUUID == "" {
+	key := stepUpSessionKey(sessionToken)
+	if key == "" || userUUID == "" {
 		return time.Time{}
 	}
 	now := time.Now().UTC()
@@ -319,7 +330,7 @@ func GrantStepUp(sessionToken, userUUID, clientIP string) time.Time {
 			delete(stepUpGrants, k)
 		}
 	}
-	stepUpGrants[sessionToken] = stepUpGrant{
+	stepUpGrants[key] = stepUpGrant{
 		UserUUID:  userUUID,
 		IP:        normIP,
 		ExpiresAt: expiresAt,
@@ -331,7 +342,8 @@ func GrantStepUp(sessionToken, userUUID, clientIP string) time.Time {
 // GetStepUpExpiry returns the remaining expiration timestamp if a valid step-up grant exists
 // for the given sessionToken, userUUID, and clientIP.
 func GetStepUpExpiry(sessionToken, userUUID, clientIP string) (time.Time, bool) {
-	if sessionToken == "" || userUUID == "" {
+	key := stepUpSessionKey(sessionToken)
+	if key == "" || userUUID == "" {
 		return time.Time{}, false
 	}
 	now := time.Now().UTC()
@@ -340,12 +352,12 @@ func GetStepUpExpiry(sessionToken, userUUID, clientIP string) (time.Time, bool) 
 	stepUpMu.Lock()
 	defer stepUpMu.Unlock()
 
-	g, ok := stepUpGrants[sessionToken]
+	g, ok := stepUpGrants[key]
 	if !ok {
 		return time.Time{}, false
 	}
 	if now.After(g.ExpiresAt) {
-		delete(stepUpGrants, sessionToken)
+		delete(stepUpGrants, key)
 		return time.Time{}, false
 	}
 	if g.UserUUID != userUUID {
@@ -359,11 +371,12 @@ func GetStepUpExpiry(sessionToken, userUUID, clientIP string) (time.Time, bool) 
 
 // RevokeStepUpBySession removes any step-up elevation associated with sessionToken.
 func RevokeStepUpBySession(sessionToken string) {
-	if sessionToken == "" {
+	key := stepUpSessionKey(sessionToken)
+	if key == "" {
 		return
 	}
 	stepUpMu.Lock()
-	delete(stepUpGrants, sessionToken)
+	delete(stepUpGrants, key)
 	stepUpMu.Unlock()
 }
 
@@ -386,9 +399,10 @@ func RevokeOtherStepUpsForUser(userUUID, keepSession string) {
 	if userUUID == "" {
 		return
 	}
+	keepKey := stepUpSessionKey(keepSession)
 	stepUpMu.Lock()
 	for k, g := range stepUpGrants {
-		if g.UserUUID == userUUID && k != keepSession {
+		if g.UserUUID == userUUID && k != keepKey {
 			delete(stepUpGrants, k)
 		}
 	}

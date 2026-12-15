@@ -84,6 +84,9 @@ func (c *Controller) Register(r *gin.Engine) {
 	r.GET("/api/me", jsonrpc.Bind("public:getMe", jsonrpc.WithRaw()))
 	r.GET("/api/oauth", publicapi.OAuth)
 	r.GET("/api/oauth_callback", publicapi.OAuthCallback)
+	r.GET("/api/oauth/2fa/status", publicapi.OAuth2FAStatus)
+	r.POST("/api/oauth/2fa", publicapi.VerifyOAuth2FA)
+	r.DELETE("/api/oauth/2fa", publicapi.CancelOAuth2FA)
 
 	g := r.Group(APIPath, c.requireActive)
 	g.GET("/auth", c.authStatus)

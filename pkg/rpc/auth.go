@@ -340,6 +340,9 @@ func CheckPrincipal(p *Principal, method string) bool {
 	if !p.HasRole(minRole) {
 		return false
 	}
+	if IsUserSessionOnly(method) {
+		return p.Type == PrincipalUser
+	}
 	if p.IsAPIKey && minRole == RoleAdmin {
 		return p.HasScope(RequiredScope(method))
 	}

@@ -186,21 +186,40 @@ func TestAPIKeyDataMaskingOption(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create account: %v", err)
 	}
+	// Default (omitted DataMasking) must be enabled (true).
 	created, rawSecret, err := CreateAPIKey(CreateAPIKeyInput{
-		UserUUID:    user.UUID,
-		Name:        "AI ReadOnly",
-		Scopes:      []string{rpc.ScopeNodesRead},
-		DataMasking: true,
+		UserUUID: user.UUID,
+		Name:     "AI ReadOnly",
+		Scopes:   []string{rpc.ScopeNodesRead},
 	})
 	if err != nil {
 		t.Fatalf("CreateAPIKey: %v", err)
 	}
 	if !created.DataMasking {
-		t.Fatal("expected DataMasking = true")
+		t.Fatal("expected default DataMasking = true")
 	}
 	authRes, ok := AuthenticateAPIKey("Bearer "+rawSecret, "127.0.0.1", false)
 	if !ok || !authRes.DataMasking {
 		t.Fatalf("AuthenticateAPIKey DataMasking = %v, ok=%v", authRes.DataMasking, ok)
+	}
+
+	// Explicit false must be preserved on creation.
+	explicitFalse := false
+	unmasked, rawUnmasked, err := CreateAPIKey(CreateAPIKeyInput{
+		UserUUID:    user.UUID,
+		Name:        "Unmasked Explicit",
+		Scopes:      []string{rpc.ScopeNodesRead},
+		DataMasking: &explicitFalse,
+	})
+	if err != nil {
+		t.Fatalf("CreateAPIKey explicit false: %v", err)
+	}
+	if unmasked.DataMasking {
+		t.Fatal("expected explicit DataMasking = false")
+	}
+	authUnmasked, ok := AuthenticateAPIKey("Bearer "+rawUnmasked, "127.0.0.1", false)
+	if !ok || authUnmasked.DataMasking {
+		t.Fatalf("AuthenticateAPIKey explicit false = %v, ok=%v", authUnmasked.DataMasking, ok)
 	}
 
 	disabled := false

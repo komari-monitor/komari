@@ -81,8 +81,6 @@ func init() {
 		"admin:getLogs",
 		"admin:getSessions",
 		"admin:getDatabaseSize",
-		"admin:dbTables",
-		"admin:dbQuery",
 		"admin:testGeoip",
 		"admin:listPlugins",
 		"admin:getPluginLogs",
@@ -96,13 +94,18 @@ func init() {
 		"admin:deleteSession",
 		"admin:deleteAllSessions",
 		"admin:vacuumDatabase",
-		"admin:dbExec",
 		"admin:setPluginEnabled",
 		"admin:deletePlugin",
 		"admin:setPluginConfiguration",
 		"admin:updateMetricDefinition",
 		"admin:startMetricMigration",
 		"admin:cancelMetricMigration",
+	)
+	// Raw SQL inspection and execution are restricted to interactive admin user sessions.
+	rpc.RegisterUserSessionOnly(
+		"admin:dbTables",
+		"admin:dbQuery",
+		"admin:dbExec",
 	)
 }
 

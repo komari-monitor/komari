@@ -39,13 +39,14 @@ func (g *Generic) GetAuthorizationURL(redirectURI string) (string, string) {
 func (g *Generic) OnCallback(ctx *gin.Context, state string, query map[string]string, callbackURI string) (factory.OidcCallback, error) {
 	code := query["code"]
 
-	// 验证state防止CSRF攻击
+	// 验证state防止CSRF攻击（一次性消费）
 	if g.stateCache == nil {
 		return factory.OidcCallback{}, fmt.Errorf("state cache not initialized")
 	}
 	if _, ok := g.stateCache.Get(state); !ok {
 		return factory.OidcCallback{}, fmt.Errorf("invalid state")
 	}
+	g.stateCache.Delete(state)
 
 	if code == "" {
 		return factory.OidcCallback{}, fmt.Errorf("no code provided")

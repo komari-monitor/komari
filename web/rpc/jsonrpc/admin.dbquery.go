@@ -63,10 +63,10 @@ type databaseTablesResponse struct {
 func init() {
 	RegisterWithGroupAndMeta("dbQuery", rpc.RoleAdmin, adminDBQuery, &rpc.MethodMeta{
 		Name:    "admin:dbQuery",
-		Summary: "Execute a SQL query against the main or metrics database",
+		Summary: "Execute a read-only SQL query against the main or metrics database (interactive admin session only)",
 		Params: []rpc.ParamMeta{
 			{Name: "database", Type: "main | metrics", Description: "Database target (default main)"},
-			{Name: "sql", Type: "string", Required: true, Description: "SQL query to execute"},
+			{Name: "sql", Type: "string", Required: true, Description: "Read-only SQL query to execute"},
 			{Name: "args", Type: "any[]", Description: "Positional SQL parameters"},
 			{Name: "limit", Type: "number", Description: "Maximum rows to return (default 1000, max 10000)"},
 		},
@@ -74,7 +74,7 @@ func init() {
 	})
 	RegisterWithGroupAndMeta("dbExec", rpc.RoleAdmin, adminDBExec, &rpc.MethodMeta{
 		Name:    "admin:dbExec",
-		Summary: "Execute a SQL statement against the main or metrics database",
+		Summary: "Execute a SQL statement against the main or metrics database (interactive admin session + 2FA)",
 		Params: []rpc.ParamMeta{
 			{Name: "database", Type: "main | metrics", Description: "Database target (default main)"},
 			{Name: "sql", Type: "string", Required: true, Description: "SQL statement to execute"},
@@ -82,9 +82,10 @@ func init() {
 		},
 		Returns: "{ database: string, driver: string, rows_affected: number, last_insert_id: number | null }",
 	})
+	rpc.MarkSensitive("admin:dbExec")
 	RegisterWithGroupAndMeta("dbTables", rpc.RoleAdmin, adminDBTables, &rpc.MethodMeta{
 		Name:    "admin:dbTables",
-		Summary: "List tables in the main or metrics database",
+		Summary: "List tables in the main or metrics database (interactive admin session only)",
 		Params: []rpc.ParamMeta{
 			{Name: "database", Type: "main | metrics", Description: "Database target (default main)"},
 		},
@@ -96,6 +97,9 @@ func adminDBQuery(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonR
 	params, target, statement, limit, rpcErr := parseDatabaseQueryParams(req)
 	if rpcErr != nil {
 		return nil, rpcErr
+	}
+	if err := validateReadOnlyQuerySQL(statement); err != nil {
+		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
 	}
 
 	response, err := queryDatabase(ctx, target, statement, params.Args, limit)
@@ -290,16 +294,120 @@ func listDatabaseTables(ctx context.Context, target string) (databaseTablesRespo
 func openDatabaseRows(ctx context.Context, target, statement string, args ...any) (*sql.Rows, metricstore.Driver, func(), error) {
 	switch target {
 	case databaseTargetMain:
-		db, err := dbcore.GetDBInstance().DB()
-		if err != nil {
-			return nil, "", nil, err
-		}
-		rows, err := db.QueryContext(ctx, statement, args...)
-		return rows, metricstore.DriverSQLite, func() {}, err
+		rows, release, err := dbcore.QueryReadOnlyContext(ctx, statement, args...)
+		return rows, metricstore.DriverSQLite, release, err
 	case databaseTargetMetrics:
-		return metricstore.QueryContext(ctx, statement, args...)
+		return metricstore.QueryReadOnlyContext(ctx, statement, args...)
 	default:
 		return nil, "", nil, fmt.Errorf("unsupported database target: %s", target)
+	}
+}
+
+// validateReadOnlyQuerySQL enforces single-statement read-only SQL syntax as
+// defense-in-depth alongside engine-level read-only connections/transactions.
+func validateReadOnlyQuerySQL(statement string) error {
+	trimmed := strings.TrimSpace(statement)
+	if trimmed == "" {
+		return fmt.Errorf("sql is required")
+	}
+
+	var firstKeyword strings.Builder
+	seenFirstKeyword := false
+	seenSemicolon := false
+
+	for i := 0; i < len(trimmed); {
+		ch := trimmed[i]
+		// Whitespace
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' {
+			i++
+			continue
+		}
+		// Line comment: -- ...
+		if ch == '-' && i+1 < len(trimmed) && trimmed[i+1] == '-' {
+			i += 2
+			for i < len(trimmed) && trimmed[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Block comment: /* ... */
+		if ch == '/' && i+1 < len(trimmed) && trimmed[i+1] == '*' {
+			i += 2
+			closed := false
+			for i+1 < len(trimmed) {
+				if trimmed[i] == '*' && trimmed[i+1] == '/' {
+					i += 2
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return fmt.Errorf("unterminated SQL comment")
+			}
+			continue
+		}
+
+		if seenSemicolon {
+			return fmt.Errorf("admin:dbQuery only accepts a single read-only SQL statement")
+		}
+
+		if ch == ';' {
+			seenSemicolon = true
+			i++
+			continue
+		}
+
+		// Quoted literals / identifiers
+		if ch == '\'' || ch == '"' || ch == '`' {
+			if !seenFirstKeyword {
+				return fmt.Errorf("admin:dbQuery only permits read-only SELECT/WITH/EXPLAIN/VALUES/SHOW/DESCRIBE queries")
+			}
+			quote := ch
+			i++
+			closed := false
+			for i < len(trimmed) {
+				if trimmed[i] == quote {
+					if i+1 < len(trimmed) && trimmed[i+1] == quote {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return fmt.Errorf("unterminated quoted SQL string")
+			}
+			continue
+		}
+
+		if !seenFirstKeyword {
+			if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') {
+				for i < len(trimmed) && ((trimmed[i] >= 'a' && trimmed[i] <= 'z') || (trimmed[i] >= 'A' && trimmed[i] <= 'Z') || trimmed[i] == '_') {
+					firstKeyword.WriteByte(trimmed[i])
+					i++
+				}
+				seenFirstKeyword = true
+				continue
+			}
+			return fmt.Errorf("admin:dbQuery only permits read-only SELECT/WITH/EXPLAIN/VALUES/SHOW/DESCRIBE queries")
+		}
+
+		i++
+	}
+
+	if !seenFirstKeyword {
+		return fmt.Errorf("sql is required")
+	}
+
+	switch strings.ToUpper(firstKeyword.String()) {
+	case "SELECT", "WITH", "EXPLAIN", "VALUES", "SHOW", "DESCRIBE", "DESC":
+		return nil
+	default:
+		return fmt.Errorf("admin:dbQuery only permits read-only SELECT/WITH/EXPLAIN/VALUES/SHOW/DESCRIBE queries (got %s); use admin:dbExec for mutations", strings.ToUpper(firstKeyword.String()))
 	}
 }
 

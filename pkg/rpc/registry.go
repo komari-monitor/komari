@@ -32,18 +32,20 @@ type MethodMeta struct {
 // RegisteredMethod describes a non-internal registered RPC method and its
 // associated metadata and scope configuration.
 type RegisteredMethod struct {
-	Method   string
-	Meta     MethodMeta
-	HasScope bool
-	Scope    string
+	Method          string
+	Meta            MethodMeta
+	HasScope        bool
+	Scope           string
+	UserSessionOnly bool
 }
 
 type methodEntry struct {
-	handler   Handler
-	meta      *MethodMeta
-	scope     string
-	hasScope  bool
-	sensitive bool
+	handler         Handler
+	meta            *MethodMeta
+	scope           string
+	hasScope        bool
+	sensitive       bool
+	userSessionOnly bool
 }
 
 var (
@@ -124,7 +126,7 @@ func Unregister(method string) bool {
 	}
 	e.handler = nil
 	e.meta = nil
-	if !e.hasScope && !e.sensitive {
+	if !e.hasScope && !e.sensitive && !e.userSessionOnly {
 		delete(registry, method)
 	}
 	return true
@@ -167,6 +169,25 @@ func HasExplicitMethodScope(method string) bool {
 	defer regMu.RUnlock()
 	e := registry[method]
 	return e != nil && e.hasScope
+}
+
+// RegisterUserSessionOnly restricts the given methods to interactive user
+// sessions only, denying all API keys (including ScopeFullAdmin "*").
+func RegisterUserSessionOnly(methods ...string) {
+	regMu.Lock()
+	for _, method := range methods {
+		entryLocked(method).userSessionOnly = true
+	}
+	regMu.Unlock()
+}
+
+// IsUserSessionOnly reports whether method may only be invoked by an
+// interactive user session (PrincipalUser).
+func IsUserSessionOnly(method string) bool {
+	regMu.RLock()
+	defer regMu.RUnlock()
+	e := registry[method]
+	return e != nil && e.userSessionOnly
 }
 
 func MarkSensitive(method string) {
@@ -282,10 +303,11 @@ func ListRegisteredMethods() []RegisteredMethod {
 			}
 		}
 		out = append(out, RegisteredMethod{
-			Method:   name,
-			Meta:     meta,
-			HasScope: e.hasScope,
-			Scope:    e.scope,
+			Method:          name,
+			Meta:            meta,
+			HasScope:        e.hasScope,
+			Scope:           e.scope,
+			UserSessionOnly: e.userSessionOnly,
 		})
 	}
 	regMu.RUnlock()

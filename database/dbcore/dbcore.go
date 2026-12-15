@@ -2,7 +2,9 @@ package dbcore
 
 import (
 	"archive/zip"
+	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -169,9 +171,12 @@ func unzipToDir(zipPath, dstDir string) error {
 }
 
 var (
-	instance *gorm.DB
-	once     sync.Once
-	initErr  error
+	instance       *gorm.DB
+	once           sync.Once
+	initErr        error
+	mainDBFileSpec string
+	readOnlyMu     sync.Mutex
+	readOnlySQLDB  *sql.DB
 )
 
 // SystemVersionKey 是记录“上次启动所用版本标识”的配置键（存于 configs 表）。
@@ -307,6 +312,70 @@ func buildSQLiteDSN(databaseFile string) string {
 	return "file:" + filepath.ToSlash(databaseFile) + separator + params
 }
 
+func isSQLiteMemorySpec(databaseFile string) bool {
+	trimmed := strings.TrimSpace(databaseFile)
+	return trimmed == ":memory:" || strings.Contains(trimmed, "mode=memory")
+}
+
+func buildReadOnlySQLiteDSN(databaseFile string) string {
+	if databaseFile == "" {
+		databaseFile = "./data/komari.db"
+	}
+
+	params := fmt.Sprintf("mode=ro&_busy_timeout=%d&_query_only=1", mainSQLiteBusyTimeout.Milliseconds())
+	separator := "?"
+	if strings.Contains(databaseFile, "?") {
+		separator = "&"
+	}
+
+	if strings.HasPrefix(databaseFile, "file:") {
+		return databaseFile + separator + params
+	}
+	return "file:" + filepath.ToSlash(databaseFile) + separator + params
+}
+
+// QueryReadOnlyContext executes a SQL query against the main SQLite database
+// using a read-only handle (mode=ro + PRAGMA query_only=ON for file databases,
+// or PRAGMA query_only=ON on a pinned connection for in-memory databases).
+func QueryReadOnlyContext(ctx context.Context, statement string, args ...any) (*sql.Rows, func(), error) {
+	if err := Initialize(); err != nil {
+		return nil, nil, err
+	}
+	if isSQLiteMemorySpec(mainDBFileSpec) {
+		sqlDB, err := instance.DB()
+		if err != nil {
+			return nil, nil, err
+		}
+		return sqlitetune.QueryReadOnlyContext(ctx, sqlDB, statement, args...)
+	}
+
+	roDB, err := getReadOnlySQLDB()
+	if err != nil {
+		return nil, nil, err
+	}
+	rows, err := roDB.QueryContext(ctx, statement, args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	return rows, func() {}, nil
+}
+
+func getReadOnlySQLDB() (*sql.DB, error) {
+	readOnlyMu.Lock()
+	defer readOnlyMu.Unlock()
+	if readOnlySQLDB != nil {
+		return readOnlySQLDB, nil
+	}
+	roDB, err := sqlitetune.OpenReadOnly(buildReadOnlySQLiteDSN(mainDBFileSpec), mainSQLiteBusyTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("open read-only SQLite connection pool: %w", err)
+	}
+	roDB.SetMaxOpenConns(4)
+	roDB.SetMaxIdleConns(2)
+	readOnlySQLDB = roDB
+	return readOnlySQLDB, nil
+}
+
 func mainSQLiteOptions() sqlitetune.Options {
 	return sqlitetune.Options{
 		BusyTimeout:           mainSQLiteBusyTimeout,
@@ -348,6 +417,12 @@ func GetDBInstanceIfInitialized() *gorm.DB {
 
 // Close 关闭底层数据库连接，供关闭流程调用。
 func Close() error {
+	readOnlyMu.Lock()
+	if readOnlySQLDB != nil {
+		_ = readOnlySQLDB.Close()
+		readOnlySQLDB = nil
+	}
+	readOnlyMu.Unlock()
 	if instance == nil {
 		return nil
 	}
@@ -424,6 +499,7 @@ func doInitialize() error {
 		// _txlock=immediate lets writes acquire their lock before reads can
 		// turn into a lock-upgrade conflict. sqlitetune applies the remaining
 		// per-connection PRAGMAs whenever database/sql opens a connection.
+		mainDBFileSpec = resolveDatabaseFile()
 		dsn := buildSQLiteDSN(flags.DatabaseFile)
 		sqlDB, dbErr := sqlitetune.Open(dsn, mainSQLiteOptions())
 		if dbErr != nil {
@@ -498,7 +574,35 @@ func doInitialize() error {
 	if err := migrateLegacyAPIKey(instance); err != nil {
 		logger.Errorf("dbcore", "Failed to migrate legacy API key: %v", err)
 	}
+	if err := migratePlaintextSessions(instance); err != nil {
+		logger.Errorf("dbcore", "Failed to migrate plaintext sessions: %v", err)
+	}
 
+	return nil
+}
+
+// migratePlaintextSessions hashes any legacy plaintext Session.Session values
+// in place using the same "sha256:<hex>" format used by accounts.HashSessionToken.
+func migratePlaintextSessions(db *gorm.DB) error {
+	if db == nil {
+		return nil
+	}
+	const hashPrefix = "sha256:"
+	var sessions []models.Session
+	if err := db.Find(&sessions).Error; err != nil {
+		return err
+	}
+	for _, s := range sessions {
+		if s.Session == "" || (strings.HasPrefix(s.Session, hashPrefix) && len(s.Session) == len(hashPrefix)+64) {
+			continue
+		}
+		sum := sha256.Sum256([]byte(s.Session))
+		hashed := hashPrefix + hex.EncodeToString(sum[:])
+		if err := db.Model(&models.Session{}).Where("session = ?", s.Session).Update("session", hashed).Error; err != nil {
+			// If a hashed row already exists for the same token, drop the legacy duplicate.
+			_ = db.Where("session = ?", s.Session).Delete(&models.Session{}).Error
+		}
+	}
 	return nil
 }
 

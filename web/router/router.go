@@ -44,6 +44,9 @@ func registerPublicRoutes(r *gin.Engine) {
 	r.GET("/api/logout", public_api.Logout)
 	r.GET("/api/oauth", public_api.OAuth)
 	r.GET("/api/oauth_callback", public_api.OAuthCallback)
+	r.GET("/api/oauth/2fa/status", public_api.OAuth2FAStatus)
+	r.POST("/api/oauth/2fa", public_api.VerifyOAuth2FA)
+	r.DELETE("/api/oauth/2fa", public_api.CancelOAuth2FA)
 	// 插件公开页面（visibility=public 的 iframe 页面），无需鉴权。
 	r.GET("/api/plugin/:short/*filepath", public_api.ServePluginFile)
 	// 短期文件预览令牌公开下载/上传入口，供 Office 在线预览或 agent/脚本大文件传输。
@@ -156,11 +159,11 @@ func registerAdminRoutes(r *gin.Engine) {
 		apiKeys.DELETE("/:id", admin.DeleteAPIKey)
 	}
 
-	// oauth2 绑定走重定向，保留 REST handler，仅允许交互式用户会话访问。
+	// oauth2 绑定/解绑要求交互式用户会话 + POST + 2FA 二次确认。
 	oauth2 := g.Group("/oauth2", api.RequireUserSession())
 	{
-		oauth2.GET("/bind", admin.BindingExternalAccount)
-		oauth2.POST("/unbind", admin.UnbindExternalAccount)
+		oauth2.POST("/bind", api.RequireSensitive2FA(), admin.BindingExternalAccount)
+		oauth2.POST("/unbind", api.RequireSensitive2FA(), admin.UnbindExternalAccount)
 	}
 
 	// --- 以下全部 JSON -> RPC2 ---

@@ -107,8 +107,66 @@ func TestExpiredSessionIsRejectedAndRemoved(t *testing.T) {
 	if _, err := GetSession(session); err == nil {
 		t.Fatal("expired session resolved successfully")
 	}
-	if got := countSessions(t, "session = ?", session); got != 0 {
+	if got := countSessions(t, "session = ?", HashSessionToken(session)); got != 0 {
 		t.Fatalf("expired session was not removed, %d rows remain", got)
+	}
+}
+
+// TestSessionTokensAreHashedAndPublicIDsNonReplayable verifies session tokens
+// are hashed at rest, DB hashes and public IDs cannot be replayed as cookies,
+// and DeleteSessionByIdentifier revokes both the session and its step-up grant.
+func TestSessionTokensAreHashedAndPublicIDsNonReplayable(t *testing.T) {
+	resetAccountsState(t)
+	user, err := CreateAccount("hashed-sess-user", "Strong-password1")
+	if err != nil {
+		t.Fatalf("create account: %v", err)
+	}
+
+	raw, err := CreateSession(user.UUID, 3600, "ua", "198.51.100.20", "password")
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	storedHash := HashSessionToken(raw)
+	publicID := SessionPublicID(raw)
+
+	if countSessions(t, "session = ?", raw) != 0 {
+		t.Fatal("raw session token must not be stored in plaintext")
+	}
+	if countSessions(t, "session = ?", storedHash) != 1 {
+		t.Fatal("hashed session token was not stored in database")
+	}
+	if _, err := GetSession(storedHash); err == nil {
+		t.Fatal("stored session hash must not authenticate as a session cookie")
+	}
+	if _, err := GetSession(publicID); err == nil {
+		t.Fatal("public session ID must not authenticate as a session cookie")
+	}
+
+	infos, err := GetAllSessionInfos()
+	if err != nil || len(infos) != 1 {
+		t.Fatalf("GetAllSessionInfos = %d, %v", len(infos), err)
+	}
+	if infos[0].Session != publicID || infos[0].ID != publicID {
+		t.Fatalf("session info IDs = (%q, %q), want %q", infos[0].ID, infos[0].Session, publicID)
+	}
+	if infos[0].Session == raw || infos[0].Session == storedHash {
+		t.Fatalf("session info leaked secret token or hash: %q", infos[0].Session)
+	}
+
+	GrantStepUp(raw, user.UUID, "198.51.100.20")
+	if _, ok := GetStepUpExpiry(raw, user.UUID, "198.51.100.20"); !ok {
+		t.Fatal("expected step-up grant to be active")
+	}
+
+	deleted, found, err := DeleteSessionByIdentifier(publicID)
+	if err != nil || !found || deleted == nil {
+		t.Fatalf("DeleteSessionByIdentifier = %v, %v, %v", deleted, found, err)
+	}
+	if _, err := GetSession(raw); err == nil {
+		t.Fatal("deleted session still resolved")
+	}
+	if _, ok := GetStepUpExpiry(raw, user.UUID, "198.51.100.20"); ok {
+		t.Fatal("step-up grant survived session deletion by public ID")
 	}
 }
 

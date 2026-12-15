@@ -246,6 +246,25 @@ func (s *Store) QueryContext(ctx context.Context, query string, args ...any) (*s
 	return s.reader().QueryContext(ctx, query, args...)
 }
 
+func (s *Store) QueryReadOnlyContext(ctx context.Context, query string, args ...any) (*sql.Rows, func(), error) {
+	if err := s.ensureOpen(); err != nil {
+		return nil, nil, err
+	}
+	if s.cfg.Driver == DriverSQLite {
+		return sqlitetune.QueryReadOnlyContext(ctx, s.reader(), query, args...)
+	}
+	tx, err := s.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, nil, err
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		_ = tx.Rollback()
+		return nil, nil, err
+	}
+	return rows, func() { _ = tx.Rollback() }, nil
+}
+
 func (s *Store) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	if err := s.ensureOpen(); err != nil {
 		return nil, err
@@ -1384,6 +1403,26 @@ func CleanupExpired(ctx context.Context, now time.Time) (int64, error) {
 
 func QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, Driver, func(), error) {
 	return QueryForDriver(ctx, func(Driver) (string, error) { return query, nil }, args...)
+}
+
+func QueryReadOnlyContext(ctx context.Context, query string, args ...any) (*sql.Rows, Driver, func(), error) {
+	if err := storeOperations.Acquire(ctx, 1); err != nil {
+		return nil, "", nil, fmt.Errorf("wait for metric store operations before query: %w", err)
+	}
+	s := GetStore()
+	if s == nil {
+		storeOperations.Release(1)
+		return nil, "", nil, ErrStoreNotInitialized
+	}
+	rows, releaseQuery, err := s.QueryReadOnlyContext(ctx, query, args...)
+	if err != nil {
+		storeOperations.Release(1)
+		return nil, "", nil, err
+	}
+	return rows, s.Driver(), func() {
+		releaseQuery()
+		storeOperations.Release(1)
+	}, nil
 }
 
 func QueryForDriver(ctx context.Context, query func(Driver) (string, error), args ...any) (*sql.Rows, Driver, func(), error) {
