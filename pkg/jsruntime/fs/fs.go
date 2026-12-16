@@ -711,6 +711,7 @@ func encodeFSData(vm *moejs.Runtime, data []byte, encoding string) moejs.Value {
 	}
 	return native.From(vm, buffer.EncodeBytes(vm, data, native.From(vm, encoding)))
 }
+
 // fsWriteFileMode resolves the file creation mode for writeFile/appendFile.
 // Under Node.js semantics, a string third argument specifies the text encoding
 // (e.g. "utf8"), never the file mode.
@@ -831,16 +832,23 @@ func (m *Module) registerFile(file *os.File) (int, error) {
 	m.fileID++
 	fd := m.fileID
 	m.fileMu.Unlock()
-	var resourceID uint64
-	resourceID = m.runtime.AddResource(func() {
-		m.removeFileResource(resourceID)
+	// AddResource may call the closer before it returns. Do not hold fileMu
+	// across that call; use it to serialize closure with publication instead.
+	// The closer captures the immutable fd, not AddResource's return value.
+	closed := false // guarded by fileMu
+	resourceID := m.runtime.AddResource(func() {
+		m.fileMu.Lock()
+		closed = true
+		delete(m.files, fd)
+		m.fileMu.Unlock()
 		_ = file.Close()
 	})
-	if resourceID == 0 {
+	m.fileMu.Lock()
+	if resourceID == 0 || closed {
+		m.fileMu.Unlock()
 		m.lifecycleMu.RUnlock()
 		return 0, errors.New("JavaScript runtime is closed")
 	}
-	m.fileMu.Lock()
 	m.files[fd] = nodeFileHandle{file: file, resourceID: resourceID}
 	if m.onFileOpen != nil {
 		m.onFileOpen(fd, file, resourceID)
@@ -848,19 +856,6 @@ func (m *Module) registerFile(file *os.File) (int, error) {
 	m.fileMu.Unlock()
 	m.lifecycleMu.RUnlock()
 	return fd, nil
-}
-func (m *Module) removeFileResource(resourceID uint64) {
-	if resourceID == 0 {
-		return
-	}
-	m.fileMu.Lock()
-	for fd, handle := range m.files {
-		if handle.resourceID == resourceID {
-			delete(m.files, fd)
-			break
-		}
-	}
-	m.fileMu.Unlock()
 }
 func fsOpenFlags(flags string) int {
 	switch flags {
