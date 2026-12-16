@@ -38,7 +38,7 @@ runs:
         INPUT_REF: ${{ inputs.ref }}
         INPUT_REPO: ${{ inputs.repository }}
       run: |
-        set -euxo pipefail
+        set -euo pipefail
         ref_re='^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$'
         if [ -n "${INPUT_REF}" ]; then
           if ! [[ "${INPUT_REF}" =~ ${ref_re} ]]; then
@@ -63,6 +63,7 @@ runs:
           echo "::error::Invalid frontend repository: must not contain whitespace or newlines." >&2
           exit 1
         fi
+        set -x
         rm -rf komari-web
         if [ -n "${INPUT_REF}" ]; then
           git clone --depth=1 --branch "${INPUT_REF}" -- "${INPUT_REPO}" komari-web
@@ -92,7 +93,7 @@ runs:
       env:
         INPUT_ARTIFACT_NAME: ${{ inputs.artifact-name }}
       run: |
-        set -euxo pipefail
+        set -euo pipefail
         name_re='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
         if [ -z "${INPUT_ARTIFACT_NAME}" ]; then
           echo "::error::Invalid artifact name: must not be empty." >&2
@@ -108,6 +109,7 @@ runs:
             exit 1
           ;;
         esac
+        set -x
         tar -czf "$RUNNER_TEMP/${INPUT_ARTIFACT_NAME}.tar.gz" -C web/public/defaultTheme .
 
     - name: Upload frontend artifact
