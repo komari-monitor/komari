@@ -72,8 +72,13 @@ func (r *RequireModule) loadNative(path string) (*engine.Object, error) {
 		return module, nil
 	}
 
+	// Registry.native is published by RegisterNativeModule under r.r.Lock,
+	// so reading it must hold the same lock (mirrors getCompiledSource).
 	var ldr ModuleLoader
-	if ldr = r.r.native[path]; ldr == nil {
+	r.r.Lock()
+	ldr = r.r.native[path]
+	r.r.Unlock()
+	if ldr == nil {
 		ldr = native[path]
 	}
 

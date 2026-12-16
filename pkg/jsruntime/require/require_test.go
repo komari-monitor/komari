@@ -2,11 +2,14 @@ package require
 
 import (
 	"errors"
+	"fmt"
+	"path/filepath"
+	"sync"
+	"testing"
+
 	"github.com/Calcium-Ion/moejs"
 	"github.com/Calcium-Ion/moejs/engine"
 	n "github.com/komari-monitor/komari/pkg/jsruntime/native"
-	"path/filepath"
-	"testing"
 )
 
 func TestModules(t *testing.T) {
@@ -67,4 +70,58 @@ func TestNativeAndPermissions(t *testing.T) {
 	if err != nil || !n.Bool(v) {
 		t.Fatal(v, err)
 	}
+}
+
+// TestRegistryNativeConcurrentAccess is the fix-4 regression test. loadNative
+// read Registry.native without holding the registry lock while
+// RegisterNativeModule wrote it under the lock, so concurrent registration
+// and require raced on the shared map. The read now holds the same lock.
+func TestRegistryNativeConcurrentAccess(t *testing.T) {
+	reg := NewRegistry()
+	reg.RegisterNativeModule("race-native", func(vm *moejs.Runtime, m *engine.Object) {
+		if err := n.Set(vm, m, "exports", 1); err != nil {
+			panic(err)
+		}
+	})
+
+	const writers = 4
+	const readers = 4
+	const iterations = 200
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			<-start
+			for i := 0; i < iterations; i++ {
+				reg.RegisterNativeModule(fmt.Sprintf("race-native-%d-%d", w, i), func(*moejs.Runtime, *engine.Object) {})
+			}
+		}(w)
+	}
+	for r := 0; r < readers; r++ {
+		vm := moejs.NewRuntime(moejs.Options{})
+		wg.Add(1)
+		go func(vm *moejs.Runtime) {
+			defer wg.Done()
+			<-start
+			for i := 0; i < iterations; i++ {
+				// A fresh RequireModule keeps the module cache empty so every
+				// Require reaches loadNative and reads Registry.native.
+				module := reg.Enable(vm)
+				value, err := module.Require("race-native")
+				if err != nil {
+					t.Errorf("require race-native: %v", err)
+					return
+				}
+				if n.Int(vm, value) != 1 {
+					t.Errorf("race-native export = %d, want 1", n.Int(vm, value))
+					return
+				}
+			}
+		}(vm)
+	}
+	close(start)
+	wg.Wait()
 }

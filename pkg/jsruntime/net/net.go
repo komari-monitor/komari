@@ -173,10 +173,27 @@ func (m *Module) newNetServer(vm *moejs.Runtime) *engine.Object {
 					return
 				}
 				connections.Add(1)
+				// Hand the connection over under a runtime resource before
+				// queuing the loop task: RunOnLoop can accept the task while the
+				// loop is stopped, and Terminate then drops it, so without a
+				// resource owning the connection it would leak.
+				preID := m.runtime.AddResource(func() { _ = connection.Close() })
+				if preID == 0 {
+					// The runtime already closed its resources; AddResource
+					// invoked the close callback above, which closed the
+					// connection.
+					connections.Add(-1)
+					return
+				}
 				if !m.runtime.RunOnLoop(func(vm *moejs.Runtime) {
 					socket := m.newNetSocket(vm, connection, func() {
 						connections.Add(-1)
 					})
+					// newNetSocket/configureNetSocket has taken over the
+					// connection: it registered the socket's own close
+					// resource, or closed the connection on failure. The
+					// handoff resource is no longer needed.
+					m.runtime.RemoveResource(preID)
 					if native.Bool(native.Get(vm, socket, "destroyed")) {
 						return
 					}
@@ -185,6 +202,7 @@ func (m *Module) newNetServer(vm *moejs.Runtime) *engine.Object {
 					})
 				}) {
 					connections.Add(-1)
+					m.runtime.RemoveResource(preID)
 					_ = connection.Close()
 					return
 				}
@@ -335,8 +353,21 @@ func (m *Module) netConnect(vm *moejs.Runtime, args []moejs.Value) *engine.Objec
 	go func() {
 		connection, err := (&net.Dialer{Timeout: m.runtime.Timeout()}).DialContext(dialContext, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 		cancelDial()
+		// Hand the connection over under a runtime resource before releasing
+		// the dialing resource: RunOnLoop can accept the task while the loop
+		// is stopped, and Terminate then drops it, so without a resource
+		// owning the connection it would leak.
+		var preID uint64
+		if connection != nil {
+			preID = m.runtime.AddResource(func() { _ = connection.Close() })
+		}
 		m.runtime.RemoveResource(pendingResourceID)
-		queued := m.runtime.RunOnLoop(func(vm *moejs.Runtime) {
+		if connection != nil && preID == 0 {
+			// The runtime already closed its resources; AddResource invoked
+			// the close callback above, which closed the connection.
+			return
+		}
+		if !m.runtime.RunOnLoop(func(vm *moejs.Runtime) {
 			attached := false
 			defer func() {
 				if !attached && connection != nil {
@@ -360,9 +391,14 @@ func (m *Module) netConnect(vm *moejs.Runtime, args []moejs.Value) *engine.Objec
 				_ = native.Set(vm, placeholder, "connecting", false)
 				return events.Emit(vm, placeholder, "connect")
 			})
-		})
-		if !queued && connection != nil {
-			_ = connection.Close()
+			// configureNetSocket (or the deferred cleanup) took over the
+			// connection; release the handoff resource now.
+			m.runtime.RemoveResource(preID)
+		}) {
+			m.runtime.RemoveResource(preID)
+			if connection != nil {
+				_ = connection.Close()
+			}
 		}
 	}()
 	return placeholder
