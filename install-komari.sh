@@ -127,9 +127,13 @@ msg() {
             en_text='Uninstallation complete'
             zh_text='卸载完成'
             ;;
-        sponsor_info)
-            en_text='Sponsors:\n  AxisNow: Self-hosted private CDN with a flexible, modular network.\n  Dream Cloud: Cost-effective Asia-Pacific hosting with direct connectivity and DDoS protection.\n  Sharon Networks: China-optimized connectivity with low latency, high bandwidth, and Tbps-scale DDoS mitigation.'
-            zh_text='赞助商：\n  AxisNow：自建私有部署 CDN，订阅式高仿 CDN，自主可控、灵活组合的 CDN 网络。\n  Dream Cloud：高性价比直连亚太高防，真高防，不虚标，打死退款。\n  Sharon Networks：亚太数据中心提供中国优化网络，低延时、高带宽，并提供 Tbps 级本地清洗高防。'
+        sponsor_line1)
+            en_text='KFCHost  Ultra-low-cost Japan VPS from $0.99/mo  Best value No.1'
+            zh_text='KFCHost 超低价日本 VPS $0.99/月 · 日本 VPS 性价比 No.1'
+            ;;
+        sponsor_line2)
+            en_text='Disk & IP included · 2TB bandwidth · Switchable China-optimized routes'
+            zh_text='含硬盘和 IP · 2TB 大流量 · 回国线路自由切'
             ;;
         language_prompt)
             en_text='Select language / 请选择语言:'
@@ -778,7 +782,63 @@ ASCII_ART
     if [ "$COLOR_ENABLED" -eq 1 ]; then
         printf '%b' "$NC"
     fi
+    show_sponsor
     show_progress
+}
+
+# 赞助商横幅：KFCHOST 字符矩阵中用颜色拼出大字，常驻显示在 ASCII 横幅下方。
+SPONSOR_URL='https://kfchost.com/center/routeflex?aff=AFF113234NWFB'
+show_sponsor() {
+    local word='KFCHOST' cols=59 rows=7 pad=2
+    # 7x7 点阵字模：# 为笔画。
+    local font_K=('##...##' '##..##.' '##.##..' '####...' '##.##..' '##..##.' '##...##')
+    local font_F=('#######' '##.....' '##.....' '######.' '##.....' '##.....' '##.....')
+    local font_C=('.######' '##.....' '##.....' '##.....' '##.....' '##.....' '.######')
+    local font_H=('##...##' '##...##' '##...##' '#######' '##...##' '##...##' '##...##')
+    local font_O=('.#####.' '##...##' '##...##' '##...##' '##...##' '##...##' '.#####.')
+    local font_S=('.######' '##.....' '##.....' '.#####.' '.....##' '.....##' '######.')
+    local font_T=('#######' '..###..' '..###..' '..###..' '..###..' '..###..' '..###..')
+    local bg='\033[0;32m' kfc='\033[1;93m' host='\033[1;97m'
+    local r c i ch letter glyph mask out='' row color
+    for ((r = 0; r < rows; r++)); do
+        # 拼出该行的掩码：K=1 F=1 C=1 H/O/S/T=2，其余为 0。
+        mask=$(printf '%*s' "$pad" '' | tr ' ' '0')
+        for ((i = 0; i < ${#word}; i++)); do
+            letter="${word:$i:1}"
+            eval "glyph=\"\${font_${letter}[$r]}\""
+            if [ "$i" -lt 3 ]; then
+                glyph="${glyph//#/1}"
+            else
+                glyph="${glyph//#/2}"
+            fi
+            mask+="${glyph//./0}0"
+        done
+        while [ ${#mask} -lt "$cols" ]; do mask+='0'; done
+        row=''
+        for ((c = 0; c < cols; c++)); do
+            ch="${word:$(( (r * cols + c) % ${#word} )):1}"
+            if [ "$COLOR_ENABLED" -eq 1 ]; then
+                case "${mask:$c:1}" in
+                    1) color="$kfc" ;;
+                    2) color="$host" ;;
+                    *) color="$bg" ;;
+                esac
+                row+="$color$ch"
+            else
+                row+="$ch"
+            fi
+        done
+        out+="$row"$'\n'
+    done
+    if [ "$COLOR_ENABLED" -eq 1 ]; then
+        printf '%b' "$out$NC"
+        printf '%b%s%b\n' '\033[1;94m' "$(msg sponsor_line1)" "$NC"
+        printf '%b%s%b\n' '\033[1;96m' "$(msg sponsor_line2)" "$NC"
+        printf '%b\033[4m%s%b\n' '\033[1;97m' "$SPONSOR_URL" "$NC"
+    else
+        printf '%s' "$out"
+        printf '%s\n%s\n%s\n' "$(msg sponsor_line1)" "$(msg sponsor_line2)" "$SPONSOR_URL"
+    fi
 }
 
 
@@ -1160,7 +1220,6 @@ install_binary() {
         progress_add "$(msg progress_complete)"
         local content
         content=$(msg no_systemd_manual "$EDITION_NAME" "$BINARY_PATH" "$LISTEN_PORT")
-        content="$(printf '%s\n\n%s' "$(msg sponsor_info)" "$content")"
         ui_msgbox "$(msg title_install_complete)" "$content"
         return
     fi
@@ -1218,7 +1277,6 @@ show_access_info() {
     content=$(msg access_info \
         "$ip" "$port" \
         "$SERVICE_NAME" "$SERVICE_NAME" "$SERVICE_NAME" "$SERVICE_NAME" "$SERVICE_NAME")
-    content="$(printf '%s\n\n%s' "$(msg sponsor_info)" "$content")"
 
     ui_msgbox "$(msg title_install_complete)" "$content"
 }
