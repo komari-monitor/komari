@@ -25,7 +25,60 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  validate-inputs:
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Validate workflow dispatch inputs
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          SERVER_REF: ${{ inputs.server_ref }}
+          FRONTEND_REF: ${{ inputs.frontend_ref }}
+        run: |
+          set -euo pipefail
+          tag_re='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+          ref_re='^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$'
+          reject() {
+            echo "::error::$1" >&2
+            exit 1
+          }
+          if [ -z "${RELEASE_TAG}" ]; then
+            reject "release_tag must not be empty."
+          fi
+          if ! [[ "${RELEASE_TAG}" =~ ${tag_re} ]]; then
+            reject "release_tag rejected: expected ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ (no whitespace, quotes, shell metachars, leading '-', '..', or '/')."
+          fi
+          case "${RELEASE_TAG}" in
+            *..*)
+              reject "release_tag must not contain '..'."
+            ;;
+          esac
+          if [ -z "${SERVER_REF}" ]; then
+            reject "server_ref must not be empty."
+          fi
+          if ! [[ "${SERVER_REF}" =~ ${ref_re} ]]; then
+            reject "server_ref rejected: expected ^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$ (no whitespace, quotes, shell metachars, leading '-', or '..')."
+          fi
+          case "${SERVER_REF}" in
+            *..*)
+              reject "server_ref must not contain '..'."
+            ;;
+          esac
+          if [ -z "${FRONTEND_REF}" ]; then
+            reject "frontend_ref must not be empty."
+          fi
+          if ! [[ "${FRONTEND_REF}" =~ ${ref_re} ]]; then
+            reject "frontend_ref rejected: expected ^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$ (no whitespace, quotes, shell metachars, leading '-', or '..')."
+          fi
+          case "${FRONTEND_REF}" in
+            *..*)
+              reject "frontend_ref must not contain '..'."
+            ;;
+          esac
+          echo "validate-inputs: ok"
+
   build-frontend:
+    needs: validate-inputs
     runs-on: ubuntu-latest
 
     steps:
@@ -39,7 +92,7 @@ jobs:
           ref: ${{ inputs.frontend_ref }}
 
   build-and-attach-binaries:
-    needs: build-frontend
+    needs: [validate-inputs, build-frontend]
     runs-on: ubuntu-latest
 
     strategy:
@@ -72,6 +125,10 @@ jobs:
           - goos: linux
             goarch: riscv64
             zig_target_triple: riscv64-linux-musl
+            binary_extension: ""
+          - goos: linux
+            goarch: loong64
+            zig_target_triple: loongarch64-linux-musl
             binary_extension: ""
 
     steps:
@@ -121,7 +178,7 @@ jobs:
           path: komari-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.binary_extension }}
 
   build-and-push-docker:
-    needs: build-and-attach-binaries
+    needs: [validate-inputs, build-and-attach-binaries]
     runs-on: ubuntu-latest
 
     steps:
@@ -150,6 +207,23 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
+      - name: Check whether this is the latest GitHub release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          REPO_OWNER="${REPO%%/*}"
+          REPO_NAME="${REPO#*/}"
+          is_latest="$(gh api graphql \
+            -f 'query=query($owner: String!, $name: String!, $tag: String!) { repository(owner: $owner, name: $name) { release(tagName: $tag) { isLatest } } }' \
+            -F owner="$REPO_OWNER" \
+            -F name="$REPO_NAME" \
+            -F tag="$TAG" \
+            --jq '.data.repository.release.isLatest')"
+          echo "is_latest=$is_latest" >> "$GITHUB_OUTPUT"
+
       - name: Build and push version Docker image
         uses: docker/build-push-action@v5
         with:
@@ -159,3 +233,9 @@ jobs:
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ inputs.release_tag }}
           no-cache: true
           provenance: false
+
+      - name: Promote Docker latest tag
+        if: steps.release.outputs.is_latest == 'true'
+        env:
+          TAG: ${{ inputs.release_tag }}
+        run: docker buildx imagetools create --tag "${REGISTRY}/${IMAGE_NAME}:latest" "${REGISTRY}/${IMAGE_NAME}:${TAG}"

@@ -34,13 +34,41 @@ runs:
 
     - name: Clone and build frontend
       shell: bash
+      env:
+        INPUT_REF: ${{ inputs.ref }}
+        INPUT_REPO: ${{ inputs.repository }}
       run: |
-        set -euxo pipefail
+        set -euo pipefail
+        ref_re='^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$'
+        if [ -n "${INPUT_REF}" ]; then
+          if ! [[ "${INPUT_REF}" =~ ${ref_re} ]]; then
+            echo "::error::Invalid frontend ref: expected ^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$ without '..'." >&2
+            exit 1
+          fi
+          case "${INPUT_REF}" in
+            *..*)
+              echo "::error::Invalid frontend ref: must not contain '..'." >&2
+              exit 1
+            ;;
+          esac
+        fi
+        case "${INPUT_REPO}" in
+          https://*) ;;
+          *)
+            echo "::error::Invalid frontend repository: expected an https:// URL without whitespace." >&2
+            exit 1
+          ;;
+        esac
+        if [[ "${INPUT_REPO}" =~ [[:space:]] ]]; then
+          echo "::error::Invalid frontend repository: must not contain whitespace or newlines." >&2
+          exit 1
+        fi
+        set -x
         rm -rf komari-web
-        if [ -n "${{ inputs.ref }}" ]; then
-          git clone --depth=1 --branch "${{ inputs.ref }}" "${{ inputs.repository }}" komari-web
+        if [ -n "${INPUT_REF}" ]; then
+          git clone --depth=1 --branch "${INPUT_REF}" -- "${INPUT_REPO}" komari-web
         else
-          git clone --depth=1 "${{ inputs.repository }}" komari-web
+          git clone --depth=1 -- "${INPUT_REPO}" komari-web
         fi
         cd komari-web
         npm install
@@ -62,9 +90,27 @@ runs:
     - name: Pack frontend artifact
       if: ${{ inputs.artifact-name != '' }}
       shell: bash
+      env:
+        INPUT_ARTIFACT_NAME: ${{ inputs.artifact-name }}
       run: |
-        set -euxo pipefail
-        tar -czf "$RUNNER_TEMP/${{ inputs.artifact-name }}.tar.gz" -C web/public/defaultTheme .
+        set -euo pipefail
+        name_re='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+        if [ -z "${INPUT_ARTIFACT_NAME}" ]; then
+          echo "::error::Invalid artifact name: must not be empty." >&2
+          exit 1
+        fi
+        if ! [[ "${INPUT_ARTIFACT_NAME}" =~ ${name_re} ]]; then
+          echo "::error::Invalid artifact name: expected ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ without '..'." >&2
+          exit 1
+        fi
+        case "${INPUT_ARTIFACT_NAME}" in
+          *..*)
+            echo "::error::Invalid artifact name: must not contain '..'." >&2
+            exit 1
+          ;;
+        esac
+        set -x
+        tar -czf "$RUNNER_TEMP/${INPUT_ARTIFACT_NAME}.tar.gz" -C web/public/defaultTheme .
 
     - name: Upload frontend artifact
       if: ${{ inputs.artifact-name != '' }}
