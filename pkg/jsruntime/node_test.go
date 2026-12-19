@@ -676,6 +676,34 @@ func TestChildProcessPermissionAndExecution(t *testing.T) {
 	}
 }
 
+func TestSpawnDrainsBothStreamsBeforeClose(t *testing.T) {
+	rt, err := New(`
+		function verify(command, env) {
+			return new Promise((resolve, reject) => {
+				const child = require("child_process").spawn(command, ["-test.run=^TestNodeChildProcessHelper$"], { env });
+				let out = 0, err = 0;
+				child.stdout.on("data", chunk => out += chunk.length);
+				child.stderr.on("data", chunk => err += chunk.length);
+				child.on("error", reject);
+				child.on("close", code => {
+					if (code !== 0 || out !== 131073 || err !== 131075) {
+						reject(new Error(JSON.stringify({ code, out, err })));
+					} else {
+						resolve(true);
+					}
+				});
+			});
+		}
+	`, Options{NodeJS: true, AllowExec: true, BaseDir: t.TempDir(), Console: io.Discard, Timeout: 30 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	if err := rt.Call("verify", os.Args[0], childHelperEnvironment("both-streams")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestChildProcessOutputLimitAndExitCode(t *testing.T) {
 	jsRuntime, err := New(`
 		function execFile(command, environment, maxBuffer) {
@@ -925,6 +953,10 @@ func TestNodeChildProcessHelper(t *testing.T) {
 	switch os.Getenv(childHelperModeEnvironment) {
 	case "":
 		return
+	case "both-streams":
+		_, _ = io.WriteString(os.Stdout, strings.Repeat("o", 131073))
+		_, _ = io.WriteString(os.Stderr, strings.Repeat("e", 131075))
+		os.Exit(0)
 	case "output":
 		_, _ = io.WriteString(os.Stdout, strings.Repeat("x", 4096))
 		os.Exit(0)
