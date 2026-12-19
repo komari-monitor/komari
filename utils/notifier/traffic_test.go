@@ -7,6 +7,8 @@ import (
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/internal/trafficledger"
 	"github.com/komari-monitor/komari/internal/ttlcache"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
 )
 
 func TestTrafficAlertTTLTracksServerCycle(t *testing.T) {
@@ -14,7 +16,7 @@ func TestTrafficAlertTTLTracksServerCycle(t *testing.T) {
 	if got := trafficAlertTTL(trafficledger.ModeMonthly, &end); got < 6*time.Hour || got > 6*time.Hour+time.Minute+time.Second {
 		t.Fatalf("monthly alert TTL = %s, want about 6h", got)
 	}
-	if got := trafficAlertTTL(trafficledger.ModeManual, nil); got != 0 {
+	if got := trafficAlertTTL(trafficledger.ModeManual, nil); got != ttlcache.NoExpiration {
 		t.Fatalf("manual alert TTL = %s, want no expiration", got)
 	}
 	if got := trafficAlertTTL(trafficledger.ModeAgent, nil); got != ttlcache.DefaultExpiration {
@@ -58,5 +60,74 @@ func TestTrafficAlertStepCalculation(t *testing.T) {
 	key := trafficAlertCacheKey(c.UUID, trafficCycleKey(trafficledger.DisplayTraffic{Mode: trafficledger.ModeMonthly, CycleStartAt: &start}))
 	if value, ok := trafficCache.Get(key); !ok || value != 85 {
 		t.Fatalf("synced step via helper = (%v, %v), want (85, true)", value, ok)
+	}
+}
+
+func TestTrafficAlertRestart(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { sqlDB.Close(); trafficCache.Flush() })
+	if err := db.AutoMigrate(&models.Client{}); err != nil {
+		t.Fatal(err)
+	}
+	const uuid = "restart-node"
+	c := models.Client{UUID: uuid, Token: "test"}
+	if err := db.Create(&c).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !advanceTrafficAlert(uuid, "agent", 85, time.Hour) || advanceTrafficAlert(uuid, "agent", 85, time.Hour) {
+		t.Fatal("expected a single in-flight notification")
+	}
+	finishTrafficAlert(db, uuid, "agent", 85, time.Hour, false)
+	if !advanceTrafficAlert(uuid, "agent", 85, time.Hour) {
+		t.Fatal("failed notification should be retried")
+	}
+	finishTrafficAlert(db, uuid, "agent", 85, time.Hour, true)
+	now := time.Now()
+	if err := restoreTrafficAlerts(db, now); err != nil {
+		t.Fatal(err)
+	}
+	if advanceTrafficAlert(uuid, "agent", 85, time.Hour) {
+		t.Fatal("duplicate alert after restart")
+	}
+	if !advanceTrafficAlert(uuid, "agent", 90, time.Hour) {
+		t.Fatal("higher threshold suppressed")
+	}
+	if advanceTrafficAlert(uuid, "agent", 0, time.Hour) || !advanceTrafficAlert(uuid, "agent", 90, time.Hour) {
+		t.Fatal("reset must rearm alerts")
+	}
+	if !advanceTrafficAlert(uuid, "new-cycle", 90, time.Hour) {
+		t.Fatal("new cycle must rearm alerts")
+	}
+	if err := restoreTrafficAlerts(db, now.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if !advanceTrafficAlert(uuid, "agent", 85, time.Hour) {
+		t.Fatal("expired marker retained")
+	}
+	if err := saveTrafficAlert(db, uuid, "manual", 90, ttlcache.NoExpiration); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreTrafficAlerts(db, now.Add(100*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if advanceTrafficAlert(uuid, "manual", 90, ttlcache.NoExpiration) {
+		t.Fatal("manual cycle expired")
+	}
+	if err := saveTrafficAlert(db, uuid, "", 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreTrafficAlerts(db, now); err != nil {
+		t.Fatal(err)
+	}
+	if trafficCache.Len() != 0 {
+		t.Fatal("reset persisted across restart")
 	}
 }

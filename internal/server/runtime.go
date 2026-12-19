@@ -45,6 +45,9 @@ const (
 
 // StartBackground starts scheduled work after all stores are ready.
 func (a *App) StartBackground() error {
+	if err := notifier.RestoreTrafficAlerts(); err != nil {
+		logger.Errorf("notifier", "restore traffic alerts: %v", err)
+	}
 	registerScheduledWork()
 	a.addCleanup("scheduler", func(context.Context) error {
 		scheduler.StopAll()

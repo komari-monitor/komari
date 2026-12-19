@@ -42,6 +42,9 @@ type Client struct {
 	TrafficLimitType string     `json:"traffic_limit_type" gorm:"type:varchar(10);default:'max'"` // 流量阈值类型：sum max min up down
 	CreatedAt        time.Time  `json:"created_at"`
 	UpdatedAt        time.Time  `json:"updated_at"`
+
+	// Last notified threshold. Only the notifier writes this column.
+	TrafficAlertState string `json:"-" gorm:"->;type:text"`
 }
 
 // User represents an authenticated user
