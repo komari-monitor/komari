@@ -368,8 +368,31 @@ func TestEventLoopRunsMicrotasksBeforeTimers(t *testing.T) {
 	}
 }
 
+// The event loop writes asynchronously. Wait for the report itself instead
+// of reading a bytes.Buffer concurrently after an arbitrary delay.
+type consoleReports chan string
+
+func (c consoleReports) Write(p []byte) (int, error) {
+	select {
+	case c <- string(p):
+	default:
+	}
+	return len(p), nil
+}
+
+func (c consoleReports) next(t *testing.T) string {
+	t.Helper()
+	select {
+	case message := <-c:
+		return message
+	case <-time.After(3 * time.Second):
+		t.Fatal("no console report from the event loop")
+		return ""
+	}
+}
+
 func TestTimerCallbackTimeoutDoesNotBlockEventLoop(t *testing.T) {
-	var output bytes.Buffer
+	output := make(consoleReports, 1)
 	runtime, err := New(`
 		function startTimer() {
 			setTimeout(() => {
@@ -381,7 +404,7 @@ func TestTimerCallbackTimeoutDoesNotBlockEventLoop(t *testing.T) {
 		function ping() {
 			return true;
 		}
-	`, Options{Console: &output, Timeout: 40 * time.Millisecond})
+	`, Options{Console: output, Timeout: 40 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,12 +413,12 @@ func TestTimerCallbackTimeoutDoesNotBlockEventLoop(t *testing.T) {
 	if err := runtime.Call("startTimer"); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(80 * time.Millisecond)
+	report := output.next(t)
 	if err := runtime.Call("ping"); err != nil {
 		t.Fatalf("timer callback blocked the event loop: %v", err)
 	}
-	if !strings.Contains(output.String(), "setTimeout callback failed") || !strings.Contains(output.String(), "timeout") {
-		t.Fatalf("timer timeout was not reported: %s", output.String())
+	if !strings.Contains(report, "setTimeout callback failed") || !strings.Contains(report, "timeout") {
+		t.Fatalf("timer timeout was not reported: %s", report)
 	}
 }
 

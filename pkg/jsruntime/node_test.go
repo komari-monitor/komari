@@ -244,7 +244,7 @@ func TestHTTPClientRequestErrorWithoutListenerStillCloses(t *testing.T) {
 	url := server.URL
 	server.Close()
 
-	var output bytes.Buffer
+	output := make(consoleReports, 1)
 	runtime, err := New(`
 		function sendMessage(url) {
 			return new Promise((resolve) => {
@@ -252,7 +252,7 @@ func TestHTTPClientRequestErrorWithoutListenerStillCloses(t *testing.T) {
 				request.on("close", () => resolve(true));
 			});
 		}
-	`, Options{NodeJS: true, BaseDir: t.TempDir(), Console: &output, Timeout: 3 * time.Second})
+	`, Options{NodeJS: true, BaseDir: t.TempDir(), Console: output, Timeout: 3 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,9 +260,8 @@ func TestHTTPClientRequestErrorWithoutListenerStillCloses(t *testing.T) {
 	if err := runtime.Call("sendMessage", url); err != nil {
 		t.Fatalf("request close did not fire after connection failure: %v", err)
 	}
-	time.Sleep(80 * time.Millisecond)
-	if !strings.Contains(output.String(), "setTimeout callback failed") {
-		t.Fatalf("unhandled request error was not surfaced: %s", output.String())
+	if report := output.next(t); !strings.Contains(report, "setTimeout callback failed") {
+		t.Fatalf("unhandled request error was not surfaced: %s", report)
 	}
 }
 
