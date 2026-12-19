@@ -69,25 +69,66 @@ func (s *Store) SeriesBatch(ctx context.Context, query BatchSeriesQuery, now tim
 	query = query.normalized()
 	now = now.UTC()
 
+	defs, accs, err := s.scanSeriesBatch(ctx, query, now)
+	if err != nil {
+		return BatchSeriesResult{}, err
+	}
+	result := BatchSeriesResult{
+		Definitions: defs,
+		Values:      make(map[string]map[Aggregation][]AggregatePoint, len(query.Specs)),
+	}
+	for name, acc := range accs {
+		var loss map[rollupKey]*rollupAggState
+		if name == MetricPingLatency && slices.Contains(acc.spec.Aggregations, AggAvg) {
+			loss, err = s.pingLossBuckets(ctx, query, now, acc, accs[MetricPingLoss])
+			if err != nil {
+				return BatchSeriesResult{}, err
+			}
+		}
+		result.Values[name] = acc.points(query.Order, loss)
+	}
+	return result, nil
+}
+
+// Reuse the paired series when available. A latency-only query or a different
+// loss resolution needs an extra scan only if a bucket contains failures.
+func (s *Store) pingLossBuckets(ctx context.Context, query BatchSeriesQuery, now time.Time, latency, loss *metricSeriesAcc) (map[rollupKey]*rollupAggState, error) {
+	spec := latency.spec
+	if loss != nil && loss.spec.Interval == spec.Interval &&
+		loss.spec.PreserveSeries == spec.PreserveSeries && loss.spec.GroupByEntity == spec.GroupByEntity &&
+		rollupFieldsForAggregations(loss.spec.Aggregations)&rollupReadSum != 0 {
+		return loss.groups, nil
+	}
+	for _, st := range latency.groups {
+		if st.summary.min != -1 {
+			continue
+		}
+		spec.MetricName, spec.Aggregations = MetricPingLoss, []Aggregation{AggSum}
+		query.Specs = []BatchSeriesSpec{spec}
+		_, extra, err := s.scanSeriesBatch(ctx, query, now)
+		if err != nil {
+			return nil, err
+		}
+		return extra[MetricPingLoss].groups, nil
+	}
+	return nil, nil
+}
+
+func (s *Store) scanSeriesBatch(ctx context.Context, query BatchSeriesQuery, now time.Time) (map[string]Definition, map[string]*metricSeriesAcc, error) {
 	metricNames := make([]string, len(query.Specs))
 	for i, spec := range query.Specs {
 		metricNames[i] = spec.MetricName
 	}
 	defs, err := s.loadBatchDefinitions(ctx, metricNames, query.CompactDefinitions)
 	if err != nil {
-		return BatchSeriesResult{}, err
+		return nil, nil, err
 	}
 
-	result := BatchSeriesResult{
-		Definitions: defs,
-		Values:      make(map[string]map[Aggregation][]AggregatePoint, len(query.Specs)),
-	}
 	basePolicy := s.rollupPolicy()
 	accs := make(map[string]*metricSeriesAcc, len(query.Specs))
 	groups := make(map[batchSeriesGroupKey]*batchSeriesGroup)
 
 	for _, spec := range query.Specs {
-		vals := make(map[Aggregation][]AggregatePoint, len(spec.Aggregations))
 		acc := &metricSeriesAcc{
 			includeIdentity: query.IncludeSeriesIdentity,
 			spec:            spec,
@@ -96,7 +137,6 @@ func (s *Store) SeriesBatch(ctx context.Context, query BatchSeriesQuery, now tim
 			rateGroups:      make(map[rollupKey]*rollupAggState),
 		}
 		for _, agg := range spec.Aggregations {
-			vals[agg] = []AggregatePoint{}
 			if agg == AggRate {
 				acc.needRate = true
 			} else {
@@ -106,7 +146,6 @@ func (s *Store) SeriesBatch(ctx context.Context, query BatchSeriesQuery, now tim
 				acc.needDigest = true
 			}
 		}
-		result.Values[spec.MetricName] = vals
 		accs[spec.MetricName] = acc
 
 		policy := basePolicy
@@ -128,6 +167,9 @@ func (s *Store) SeriesBatch(ctx context.Context, query BatchSeriesQuery, now tim
 		}
 		g.metricNames[spec.MetricName] = struct{}{}
 		g.fields |= rollupFieldsForAggregations(spec.Aggregations)
+		if spec.MetricName == MetricPingLatency && slices.Contains(spec.Aggregations, AggAvg) {
+			g.fields |= rollupReadMin
+		}
 	}
 
 	s.rollupViewMu.RLock()
@@ -137,7 +179,7 @@ func (s *Store) SeriesBatch(ctx context.Context, query BatchSeriesQuery, now tim
 		MetricNames: metricNames, EntityIDs: query.EntityIDs, Tags: query.Tags, OmitTags: query.OmitTags,
 	})
 	if err != nil {
-		return BatchSeriesResult{}, err
+		return nil, nil, err
 	}
 
 	ordered := make([]*batchSeriesGroup, 0, len(groups))
@@ -159,14 +201,10 @@ func (s *Store) SeriesBatch(ctx context.Context, query BatchSeriesQuery, now tim
 
 	for _, g := range ordered {
 		if err := s.scanRollupGroupWithTail(ctx, query, basePolicy, g, seriesByID, seriesByIdentity, accs); err != nil {
-			return BatchSeriesResult{}, err
+			return nil, nil, err
 		}
 	}
-
-	for name, acc := range accs {
-		result.Values[name] = acc.points(query.Order)
-	}
-	return result, nil
+	return defs, accs, nil
 }
 
 // scanRollupGroupWithTail reads the selected tier and transparently folds any
@@ -495,7 +533,7 @@ func (a *metricSeriesAcc) outputIdentity(meta *seriesReadMeta, entity string, pr
 	return id
 }
 
-func (a *metricSeriesAcc) points(order Order) map[Aggregation][]AggregatePoint {
+func (a *metricSeriesAcc) points(order Order, loss map[rollupKey]*rollupAggState) map[Aggregation][]AggregatePoint {
 	out := make(map[Aggregation][]AggregatePoint, len(a.spec.Aggregations))
 	keys := make([]rollupKey, 0, len(a.groups))
 	for k := range a.groups {
@@ -529,14 +567,33 @@ func (a *metricSeriesAcc) points(order Order) map[Aggregation][]AggregatePoint {
 		for _, k := range keys {
 			st := a.groups[k]
 			val, _ := st.summary.value(agg)
-			pts = append(pts, AggregatePoint{
+			point := AggregatePoint{
 				Bucket: fromMillis(k.bucket), EntityID: k.entityID, Tags: st.tags,
 				Value: val, Count: int(st.summary.count), SeriesIdentity: st.outputIdentity,
-			})
+			}
+			if agg == AggAvg && st.summary.min == -1 && loss[k] != nil {
+				point.excludePingFailures(st.summary, loss[k].summary)
+			}
+			pts = append(pts, point)
 		}
 		out[agg] = pts
 	}
 	return out
+}
+
+// A failed probe contributes -1 to the stored sum. Keep Count for loss
+// reporting and keep the failure sentinel when no probe succeeded.
+func (p *AggregatePoint) excludePingFailures(latency, loss *rollupBucket) {
+	lost := int(loss.sum)
+	if latency.count != loss.count || lost <= 0 || lost > p.Count || float64(lost) != loss.sum {
+		return
+	}
+	p.excluded = lost
+	if valid := p.ValidCount(); valid > 0 {
+		p.Value = (latency.sum + loss.sum) / float64(valid)
+	} else {
+		p.Value = -1
+	}
 }
 
 func sortSeriesKeys(keys []rollupKey, order Order) {

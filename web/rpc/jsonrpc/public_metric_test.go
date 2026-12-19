@@ -264,6 +264,60 @@ func TestPublicPingStatsFromAggregateGroupsUsesTaskNamesAndLossMetric(t *testing
 	}
 }
 
+func TestPingStatsWeightBySuccessfulProbes(t *testing.T) {
+	ctx := context.Background()
+	store, err := metricstore.Open(ctx, metricstore.DefaultStoreConfig(metricstore.DriverSQLite, filepath.Join(t.TempDir(), "ping.db")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := metricstore.EnsureBuiltinMetricDefinitions(ctx, store); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().UTC().Truncate(time.Minute).Add(-5 * time.Minute)
+	tags := map[string]string{"task_id": "1"}
+	var input []metricstore.Point
+	// One success in the first minute, three in the second, then a full outage.
+	for i, v := range []float64{168, -1, -1, 100, 100, 100, -1, -1, -1} {
+		ts := start.Add(time.Duration(i) * 20 * time.Second)
+		loss := 0.0
+		if v < 0 {
+			loss = 1
+		}
+		input = append(input,
+			metricstore.Point{MetricName: metricstore.MetricPingLatency, EntityID: "a", Tags: tags, Timestamp: ts, Value: v},
+			metricstore.Point{MetricName: metricstore.MetricPingLoss, EntityID: "a", Tags: tags, Timestamp: ts, Value: loss},
+		)
+	}
+	if err := store.WriteBatch(ctx, input); err != nil {
+		t.Fatal(err)
+	}
+	result, err := metricstore.QueryMetrics(ctx, metricstore.MetricsQuery{
+		Store: store, Mode: metricstore.QuerySeries, Source: metricstore.SourceRollup,
+		Specs: []metricstore.MetricSpec{
+			{Name: metricstore.MetricPingLatency, Interval: time.Minute},
+			{Name: metricstore.MetricPingLoss, Interval: time.Minute},
+		},
+		Entities: metricstore.EntityScope{IDs: []string{"a"}}, Grouping: metricstore.GroupSeries,
+		Start: start, End: start.Add(3 * time.Minute), Fill: metricstore.FillPolicy{PingNegativeAsNull: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups := buildPingMetricGroups(result.Values[metricstore.MetricPingLatency], result.Values[metricstore.MetricPingLoss][metricstore.AggAvg])
+	stats := publicPingStatsFromAggregateGroups("a", groups["a"], nil, nil)
+	if len(stats) != 1 || stats[0].Total != 9 || stats[0].Valid != 4 || stats[0].Avg == nil || *stats[0].Avg != 117 {
+		t.Fatalf("want (168 + 3*100)/4 = 117 ms from 4/9 valid probes, got %+v", stats)
+	}
+	for _, series := range result.Filled {
+		if series.MetricName == metricstore.MetricPingLatency {
+			if len(series.Points) != 3 || series.Points[0].Value == nil || *series.Points[0].Value != 168 || series.Points[2].Value != nil {
+				t.Fatalf("unexpected chart values: %+v", series.Points)
+			}
+		}
+	}
+}
+
 func TestPublicPingMetricStatsIncludesZeroVolatility(t *testing.T) {
 	payload, err := json.Marshal(publicPingMetricTaskStats{
 		EntityID:    "node-a",
