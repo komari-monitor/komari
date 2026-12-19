@@ -80,10 +80,21 @@ func (m *Module) connect(vm *moejs.Runtime, args []moejs.Value) *engine.Object {
 		once, _ := callable(native.Get(vm, socket, "once"))
 		_, _ = native.Call(vm, once, native.From(vm, socket), native.From(vm, "secureConnect"), native.From(vm, callback))
 	}
-	go m.establish(ctx, cancel, socket, sourceSocket, host, port, config)
+	// Register the dial cancellation as a runtime resource before starting the
+	// establish goroutine so Runtime.Close can abort a pending dial or
+	// handshake immediately instead of letting it block until the timeout.
+	pendingID := m.runtime.AddResource(cancel)
+	if pendingID == 0 {
+		// The runtime already closed its resources: AddResource invoked
+		// cancel inline, so do not start a dial that can no longer be tracked.
+		_ = native.Set(vm, socket, "connecting", false)
+		_ = native.Set(vm, socket, "destroyed", true)
+		return socket
+	}
+	go m.establish(ctx, cancel, socket, sourceSocket, host, port, config, pendingID)
 	return socket
 }
-func (m *Module) establish(ctx context.Context, cancel context.CancelFunc, socket *engine.Object, sourceSocket *engine.Object, host string, port int, config *tls.Config) {
+func (m *Module) establish(ctx context.Context, cancel context.CancelFunc, socket *engine.Object, sourceSocket *engine.Object, host string, port int, config *tls.Config, pendingID uint64) {
 	defer cancel()
 	var connection net.Conn
 	var err error
@@ -92,6 +103,9 @@ func (m *Module) establish(ctx context.Context, cancel context.CancelFunc, socke
 	} else {
 		connection, err = (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	}
+	// The dial/upgrade finished: release the pending-dial resource before the
+	// handshake registers the connection's own resource.
+	m.runtime.RemoveResource(pendingID)
 	if err != nil {
 		m.emitError(socket, err)
 		return

@@ -29,8 +29,10 @@ type Module struct {
 }
 type socketState struct {
 	connection net.Conn
-	resourceID uint64
+	resourceID atomic.Uint64
 	readerDone chan struct {
+	}
+	closeCh chan struct {
 	}
 	detaching atomic.Bool
 	closed    atomic.Bool
@@ -171,10 +173,27 @@ func (m *Module) newNetServer(vm *moejs.Runtime) *engine.Object {
 					return
 				}
 				connections.Add(1)
+				// Hand the connection over under a runtime resource before
+				// queuing the loop task: RunOnLoop can accept the task while the
+				// loop is stopped, and Terminate then drops it, so without a
+				// resource owning the connection it would leak.
+				preID := m.runtime.AddResource(func() { _ = connection.Close() })
+				if preID == 0 {
+					// The runtime already closed its resources; AddResource
+					// invoked the close callback above, which closed the
+					// connection.
+					connections.Add(-1)
+					return
+				}
 				if !m.runtime.RunOnLoop(func(vm *moejs.Runtime) {
 					socket := m.newNetSocket(vm, connection, func() {
 						connections.Add(-1)
 					})
+					// newNetSocket/configureNetSocket has taken over the
+					// connection: it registered the socket's own close
+					// resource, or closed the connection on failure. The
+					// handoff resource is no longer needed.
+					m.runtime.RemoveResource(preID)
 					if native.Bool(native.Get(vm, socket, "destroyed")) {
 						return
 					}
@@ -183,6 +202,7 @@ func (m *Module) newNetServer(vm *moejs.Runtime) *engine.Object {
 					})
 				}) {
 					connections.Add(-1)
+					m.runtime.RemoveResource(preID)
 					_ = connection.Close()
 					return
 				}
@@ -333,8 +353,21 @@ func (m *Module) netConnect(vm *moejs.Runtime, args []moejs.Value) *engine.Objec
 	go func() {
 		connection, err := (&net.Dialer{Timeout: m.runtime.Timeout()}).DialContext(dialContext, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 		cancelDial()
+		// Hand the connection over under a runtime resource before releasing
+		// the dialing resource: RunOnLoop can accept the task while the loop
+		// is stopped, and Terminate then drops it, so without a resource
+		// owning the connection it would leak.
+		var preID uint64
+		if connection != nil {
+			preID = m.runtime.AddResource(func() { _ = connection.Close() })
+		}
 		m.runtime.RemoveResource(pendingResourceID)
-		queued := m.runtime.RunOnLoop(func(vm *moejs.Runtime) {
+		if connection != nil && preID == 0 {
+			// The runtime already closed its resources; AddResource invoked
+			// the close callback above, which closed the connection.
+			return
+		}
+		if !m.runtime.RunOnLoop(func(vm *moejs.Runtime) {
 			attached := false
 			defer func() {
 				if !attached && connection != nil {
@@ -358,9 +391,14 @@ func (m *Module) netConnect(vm *moejs.Runtime, args []moejs.Value) *engine.Objec
 				_ = native.Set(vm, placeholder, "connecting", false)
 				return events.Emit(vm, placeholder, "connect")
 			})
-		})
-		if !queued && connection != nil {
-			_ = connection.Close()
+			// configureNetSocket (or the deferred cleanup) took over the
+			// connection; release the handoff resource now.
+			m.runtime.RemoveResource(preID)
+		}) {
+			m.runtime.RemoveResource(preID)
+			if connection != nil {
+				_ = connection.Close()
+			}
 		}
 	}()
 	return placeholder
@@ -396,7 +434,7 @@ func (m *Module) DetachSocket(socket *engine.Object) (net.Conn, error) {
 		return nil, errors.New("socket closed during upgrade")
 	}
 	m.sockets.Delete(socket)
-	m.runtime.RemoveResource(state.resourceID)
+	m.runtime.RemoveResource(state.resourceID.Load())
 	if err := state.connection.SetDeadline(time.Time{}); err != nil {
 		_ = state.connection.Close()
 		return nil, err
@@ -416,31 +454,49 @@ func (m *Module) configureNetSocket(vm *moejs.Runtime, socket *engine.Object, co
 	_ = native.Set(vm, socket, "localAddress", localHost)
 	_ = native.Set(vm, socket, "localPort", localPort)
 	_ = native.Set(vm, socket, "localFamily", netAddressFamily(localHost))
-	resourceID := m.runtime.AddResource(func() {
-		_ = connection.Close()
-	})
-	if resourceID == 0 {
-		_ = connection.Close()
-		if onClose != nil {
-			onClose()
-		}
-		return false
-	}
-	state := &socketState{connection: connection, resourceID: resourceID, readerDone: make(chan struct {
+	state := &socketState{connection: connection, readerDone: make(chan struct {
+	}), closeCh: make(chan struct {
 	})}
-	m.sockets.Store(socket, state)
 	var encoding atomic.Value
 	encoding.Store("")
 	var writes writequeue.Queue
 	closeSocket := func() {
 		if state.closed.CompareAndSwap(false, true) {
 			m.sockets.Delete(socket)
-			m.runtime.RemoveResource(resourceID)
+			m.runtime.RemoveResource(state.resourceID.Load())
 			_ = connection.Close()
+			// Wake the reader goroutine: a data delivery may already be queued on
+			// the event loop, and the loop can stop without ever running it
+			// (Runtime.Close closes host resources first and terminates the loop
+			// afterwards, dropping the queued task). The connection is closed
+			// above, so the reader's next Read fails fast and its error path
+			// finishes the shutdown events.
+			close(state.closeCh)
 			if onClose != nil {
 				onClose()
 			}
 		}
+	}
+	resourceID := m.runtime.AddResource(closeSocket)
+	if resourceID == 0 {
+		// The runtime already closed its resources; AddResource invoked
+		// closeSocket, which closed the connection and closeCh.
+		return false
+	}
+	state.resourceID.Store(resourceID)
+	m.sockets.Store(socket, state)
+	if state.closed.Load() {
+		// closeSocket may have run concurrently between AddResource and the
+		// Store above (Runtime.Close closes host resources before terminating
+		// the loop); its Delete landed before our Store, so drop the entry
+		// again and report failure instead of configuring a closed socket.
+		m.sockets.Delete(socket)
+		// This branch skips starting the reader goroutine, so close
+		// readerDone to wake any DetachSocket waiter that raced in after
+		// the Store above; no double close because the reader has not
+		// started yet.
+		close(state.readerDone)
+		return false
 	}
 	_ = native.Set(vm, socket, "write", native.Bind(vm, "write", 0, func(r *moejs.Realm, this moejs.Value, args []moejs.Value) (moejs.Value, error) {
 		data := append([]byte(nil), buffer.Bytes(vm, moejs.Arg(args, 0))...)
@@ -573,7 +629,16 @@ func (m *Module) configureNetSocket(vm *moejs.Runtime, socket *engine.Object, co
 					closeSocket()
 					return
 				}
-				<-delivered
+				select {
+				case <-delivered:
+				case <-state.closeCh:
+					// The socket or the runtime closed while this chunk was queued:
+					// the event loop may never run the delivery task, so stop
+					// reading. The connection is already closed, so the next Read
+					// fails fast and the error path below emits the shutdown events
+					// exactly as it does after destroy().
+					continue
+				}
 			}
 			if err != nil {
 				if state.detaching.Load() {

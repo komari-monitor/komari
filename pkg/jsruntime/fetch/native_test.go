@@ -1,10 +1,13 @@
 package fetch
 
 import (
-	"github.com/Calcium-Ion/moejs"
-	"github.com/komari-monitor/komari/pkg/jsruntime/native"
+	"context"
+	"errors"
 	"net/http"
 	"testing"
+
+	"github.com/Calcium-Ion/moejs"
+	"github.com/komari-monitor/komari/pkg/jsruntime/native"
 )
 
 func TestNativeFormDataAndBody(t *testing.T) {
@@ -42,4 +45,33 @@ func TestNativeFormDataAndBody(t *testing.T) {
 	if !native.Bool(result) {
 		t.Fatal("body/form verification failed")
 	}
+}
+
+// TestRequestContextAfterCloseIsCancelled is the fix-3 regression test.
+// Module.Close used to cancel only requests already in the abort table, so a
+// request that started after Close (including one whose signal ID was never
+// in the table) got a live context and escaped cancellation. The module now
+// records closed under abortMu and requestContext returns an already-cancelled
+// context once it is set.
+func TestRequestContextAfterCloseIsCancelled(t *testing.T) {
+	m := New(nil, http.DefaultClient, 1<<20)
+
+	trackedCtx, release := m.requestContext(7)
+	m.Close()
+
+	if trackedCtx.Err() == nil {
+		t.Fatal("Close did not cancel an already-tracked request context")
+	}
+	for _, signalID := range []int64{999999, 0, -1} {
+		ctx, cancel := m.requestContext(signalID)
+		err := ctx.Err()
+		cancel()
+		if err == nil {
+			t.Fatalf("requestContext(%d) after Close returned a live context", signalID)
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("requestContext(%d) after Close returned %v, want context.Canceled", signalID, err)
+		}
+	}
+	release()
 }

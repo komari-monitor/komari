@@ -57,6 +57,7 @@ type Module struct {
 	client       *http.Client
 	maxBodyBytes int64
 	abortMu      sync.Mutex
+	closed       bool
 	abortIDs     int64
 	abortState   map[int64]*abortSignalState
 }
@@ -296,10 +297,18 @@ func (m *Module) abortSignal(args []moejs.Value) moejs.Value {
 }
 func (m *Module) requestContext(signalID int64) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(context.Background())
-	if signalID <= 0 {
+	m.abortMu.Lock()
+	if m.closed {
+		// The module is closing: never let a request that starts now escape
+		// cancellation by returning a live context.
+		m.abortMu.Unlock()
+		cancel()
 		return ctx, cancel
 	}
-	m.abortMu.Lock()
+	if signalID <= 0 {
+		m.abortMu.Unlock()
+		return ctx, cancel
+	}
 	state := m.abortState[signalID]
 	if state != nil && state.aborted {
 		m.abortMu.Unlock()
@@ -328,13 +337,14 @@ func (m *Module) requestContext(signalID int64) (context.Context, context.Cancel
 }
 func (m *Module) Close() {
 	m.abortMu.Lock()
-	defer m.abortMu.Unlock()
+	m.closed = true
 	for _, state := range m.abortState {
 		state.aborted = true
 		for _, cancel := range state.requests {
 			cancel()
 		}
 	}
+	m.abortMu.Unlock()
 }
 func webAPIError(vm *moejs.Runtime, name, message string) moejs.Value {
 	object := native.GoError(vm, errors.New(message))
