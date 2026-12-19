@@ -74,8 +74,14 @@ func preparePoints(points []Point) ([]preparedPoint, error) {
 	return out, nil
 }
 
+// Keep the full oldest minute for rollup replacements. Raw queries still
+// enforce the exact ten-minute cutoff in queryRawPointsBatch.
+func rawMemoryCutoff(nowMS int64) int64 {
+	return bucketStartMillis(nowMS-DefaultRollupRawRetention.Milliseconds(), time.Minute.Milliseconds())
+}
+
 func (s *Store) writeRawPoints(prepared []preparedPoint, now time.Time) map[hotRollupKey]struct{} {
-	cutoff := now.UTC().UnixMilli() - DefaultRollupRawRetention.Milliseconds()
+	cutoff := rawMemoryCutoff(now.UTC().UnixMilli())
 	minuteMS := time.Minute.Milliseconds()
 	var rebuild map[hotRollupKey]struct{}
 	markRebuild := func(k hotRollupKey) {
@@ -123,7 +129,7 @@ func (s *Store) writeRawPoints(prepared []preparedPoint, now time.Time) map[hotR
 			}
 		}
 		// Trim leading samples past the raw window relative to newest sample or now.
-		seriesCutoff := max(cutoff, ser.samples[len(ser.samples)-1].ts-DefaultRollupRawRetention.Milliseconds())
+		seriesCutoff := max(cutoff, rawMemoryCutoff(ser.samples[len(ser.samples)-1].ts))
 		trimSeriesSamples(ser, seriesCutoff)
 	}
 	return rebuild
@@ -153,7 +159,7 @@ func trimSeriesSamples(ser *rawSeries, cutoff int64) {
 }
 
 func (s *Store) trimRawWindow(now time.Time) {
-	cutoff := now.UTC().UnixMilli() - DefaultRollupRawRetention.Milliseconds()
+	cutoff := rawMemoryCutoff(now.UTC().UnixMilli())
 	s.rawMu.Lock()
 	defer s.rawMu.Unlock()
 	for rk, ser := range s.raw {
