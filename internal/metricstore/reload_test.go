@@ -9,8 +9,11 @@ import (
 )
 
 func TestReloadRetentionPolicyUpdatesStoreInPlace(t *testing.T) {
+	// Cleanup runs in reverse order. Close the active SQLite store before
+	// removing its directory, otherwise Windows cannot remove metrics2.db.
+	dir := t.TempDir()
 	prepareRecoveryTest(t)
-	dbPath := filepath.Join(t.TempDir(), "metrics.db")
+	dbPath := filepath.Join(dir, "metrics.db")
 	if err := config.SetMany(map[string]any{
 		MetricDBDriverKey:                 "sqlite",
 		MetricDBDSNKey:                    dbPath,
@@ -44,7 +47,7 @@ func TestReloadRetentionPolicyUpdatesStoreInPlace(t *testing.T) {
 	}
 
 	// Changing DSN must replace the Store with a new instance.
-	dbPath2 := filepath.Join(t.TempDir(), "metrics2.db")
+	dbPath2 := filepath.Join(dir, "metrics2.db")
 	if err := config.SetMany(map[string]any{
 		MetricDBDSNKey: dbPath2,
 	}); err != nil {
