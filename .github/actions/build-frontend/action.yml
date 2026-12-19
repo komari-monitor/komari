@@ -71,7 +71,12 @@ runs:
           git clone --depth=1 -- "${INPUT_REPO}" komari-web
         fi
         cd komari-web
-        npm install
+        # Older theme refs may predate the npm lockfile.
+        if [ -f package-lock.json ]; then
+          npm ci --include=dev
+        else
+          npm install --include=dev
+        fi
         npm run build
         cd ..
 
