@@ -209,17 +209,15 @@ func TestMCPScopeFilteringMaskingAndToolCalls(t *testing.T) {
 		}
 		toolSet[tool.Name] = tool
 	}
-	if _, ok := toolSet["common_getNodes"]; !ok {
-		t.Fatal("missing common_getNodes in tools/list")
+	for _, name := range []string{"list_nodes", "get_node", "get_status", "get_traffic", "rpc_call"} {
+		if _, ok := toolSet[name]; !ok {
+			t.Errorf("missing %s in tools/list for nodes:read key", name)
+		}
 	}
-	if _, ok := toolSet["admin_listClients"]; !ok {
-		t.Fatal("missing admin_listClients in tools/list for nodes:read key")
-	}
-	if _, ok := toolSet["admin_exec"]; ok {
-		t.Fatal("admin_exec should not be exposed to nodes:read key")
-	}
-	if _, ok := toolSet["public_getVersion"]; ok {
-		t.Fatal("redundant public_getVersion should not duplicate common_getVersion")
+	for _, name := range []string{"exec", "terminal", "update_node", "common_getNodes", "admin_listClients", "public_getVersion"} {
+		if _, ok := toolSet[name]; ok {
+			t.Errorf("unexpected %s in tools/list for nodes:read key", name)
+		}
 	}
 
 	// Calling admin_listClients with data_masking=true masks IPv4, token, and remark.
@@ -240,6 +238,19 @@ func TestMCPScopeFilteringMaskingAndToolCalls(t *testing.T) {
 		t.Fatalf("expected masked IPv4 203.*.*.* in response: %s", bodyNodes)
 	}
 
+	for _, params := range []map[string]any{
+		{"name": "get_node", "arguments": map[string]any{"uuid": "node-mcp-1"}},
+		{"name": "rpc_call", "arguments": map[string]any{"method": "admin:getClient", "params": map[string]any{"uuid": "node-mcp-1"}}},
+	} {
+		w := callMCP(r, http.MethodPost, secretReadMasked, map[string]any{
+			"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": params,
+		})
+		body := w.Body.String()
+		if !strings.Contains(body, "203.*.*.*") || strings.Contains(body, "203.0.113.55") || strings.Contains(body, "agent-secret-tok-123") || strings.Contains(body, "letmein") {
+			t.Errorf("expected masked client for %s: %s", params["name"], body)
+		}
+	}
+
 	// Calling out-of-scope admin_exec is denied.
 	wExecDenied := callMCP(r, http.MethodPost, secretReadMasked, map[string]any{
 		"jsonrpc": "2.0",
@@ -252,26 +263,28 @@ func TestMCPScopeFilteringMaskingAndToolCalls(t *testing.T) {
 	}
 
 	// admin_fileCreateTransferToken stays unredacted for token & url and builds full origin URL.
-	wTransfer := callMCP(r, http.MethodPost, secretTerminalMasked, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      4,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name": "admin_fileCreateTransferToken",
-			"arguments": map[string]any{
-				"uuid":        "node-mcp-1",
-				"path":        "/tmp/archive.tar.gz",
-				"action":      "upload",
-				"ttl_seconds": 1800,
+	for _, name := range []string{"transfer_file", "admin_fileCreateTransferToken"} {
+		wTransfer := callMCP(r, http.MethodPost, secretTerminalMasked, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      4,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": name,
+				"arguments": map[string]any{
+					"uuid":        "node-mcp-1",
+					"path":        "/tmp/archive.tar.gz",
+					"action":      "upload",
+					"ttl_seconds": 1800,
+				},
 			},
-		},
-	})
-	bodyTransfer := wTransfer.Body.String()
-	if wTransfer.Code != http.StatusOK || !strings.Contains(bodyTransfer, "http://panel.test:8080/api/preview/client/node-mcp-1/file/upload?preview_token=") {
-		t.Fatalf("unexpected transfer token response: %d %s", wTransfer.Code, bodyTransfer)
-	}
-	if strings.Contains(bodyTransfer, "[REDACTED]") {
-		t.Fatalf("transfer token was redacted under data_masking=true: %s", bodyTransfer)
+		})
+		bodyTransfer := wTransfer.Body.String()
+		if wTransfer.Code != http.StatusOK || !strings.Contains(bodyTransfer, "http://panel.test:8080/api/preview/client/node-mcp-1/file/upload?preview_token=") {
+			t.Fatalf("unexpected transfer token response: %d %s", wTransfer.Code, bodyTransfer)
+		}
+		if strings.Contains(bodyTransfer, "[REDACTED]") {
+			t.Fatalf("transfer token was redacted under data_masking=true: %s", bodyTransfer)
+		}
 	}
 
 	// Object-wrapped array method admin_editOfflineNotification works via MCP.

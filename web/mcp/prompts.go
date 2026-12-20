@@ -3,6 +3,8 @@ package mcp
 import (
 	"fmt"
 	"strings"
+
+	"github.com/komari-monitor/komari/pkg/rpc"
 )
 
 type mcpPromptArgument struct {
@@ -20,7 +22,7 @@ type mcpPrompt struct {
 var builtinPrompts = []mcpPrompt{
 	{
 		Name:        "node-diagnostics",
-		Description: "Inspect Komari node status, recent metrics, logs, or execute remote diagnostics",
+		Description: "Diagnose a node using available monitoring and diagnostic tools",
 		Arguments: []mcpPromptArgument{
 			{Name: "uuid", Description: "Optional target client UUID"},
 		},
@@ -43,11 +45,33 @@ var builtinPrompts = []mcpPrompt{
 	},
 }
 
-func listPrompts() []mcpPrompt {
-	return builtinPrompts
+func promptAvailable(p *rpc.Principal, name string) bool {
+	switch name {
+	case "large-file-transfer":
+		return rpc.CheckPrincipal(p, "admin:fileCreateTransferToken")
+	case "interactive-shell":
+		return rpc.CheckPrincipal(p, "admin:terminalOpen")
+	case "node-diagnostics":
+		return rpc.CheckPrincipal(p, "common:getNodesLatestStatus")
+	}
+	return false
 }
 
-func getPrompt(name string, args map[string]string) (map[string]any, bool) {
+func listPrompts(p *rpc.Principal) []mcpPrompt {
+	prompts := make([]mcpPrompt, 0, len(builtinPrompts))
+	for _, prompt := range builtinPrompts {
+		if promptAvailable(p, prompt.Name) {
+			prompts = append(prompts, prompt)
+		}
+	}
+	return prompts
+}
+
+func getPrompt(p *rpc.Principal, name string, args map[string]string) (map[string]any, bool) {
+	name = strings.TrimSpace(name)
+	if !promptAvailable(p, name) {
+		return nil, false
+	}
 	uuidHint := strings.TrimSpace(args["uuid"])
 	if uuidHint == "" {
 		uuidHint = "<client_uuid>"
@@ -57,16 +81,18 @@ func getPrompt(name string, args map[string]string) (map[string]any, bool) {
 		pathHint = "/path/to/file"
 	}
 
-	switch strings.TrimSpace(name) {
+	switch name {
 	case "node-diagnostics":
-		text := fmt.Sprintf(
-			"Diagnose node %s:\n"+
-				"1. Call common_getNodes and common_getNodesLatestStatus (with uuid=%q if inspecting one node).\n"+
-				"2. Check recent time-series via common_getRecords or public_queryMetrics.\n"+
-				"3. If exec_run is granted, run read-only diagnostics with admin_exec (wait_seconds defaults to 20s in MCP, e.g. command=\"uname -a; uptime; df -h; free -m\").\n"+
-				"4. If terminal_access is granted, inspect config/log files with admin_fileStat and admin_fileRead (supports negative offset from EOF, e.g. offset=-4096).",
-			uuidHint, uuidHint,
-		)
+		text := fmt.Sprintf("Diagnose node %q. Use list_nodes to identify nodes and get_status for live status. Check list_metrics, then query_metrics with entity_id set to the node UUID.", uuidHint)
+		if rpc.CheckPrincipal(p, "admin:getLogs") {
+			text += "\nCheck get_logs for relevant audit events."
+		}
+		if rpc.CheckPrincipal(p, "admin:exec") {
+			text += "\nUse exec for read-only shell diagnostics. Commands and results are logged."
+		}
+		if rpc.CheckPrincipal(p, "admin:fileRead") {
+			text += "\nUse read_file with offset=-4096 to inspect the end of a log file."
+		}
 		return singleUserPromptResult(builtinPrompts[0].Description, text), true
 
 	case "large-file-transfer":
@@ -75,30 +101,25 @@ func getPrompt(name string, args map[string]string) (map[string]any, bool) {
 			action = "download"
 		}
 		text := fmt.Sprintf(
-			"Transferring %q on client %s (action=%s):\n"+
-				"1. For small UTF-8/binary payloads <= 4 MiB, prefer admin_fileRead / admin_fileWrite directly.\n"+
-				"2. For larger files, call admin_fileCreateTransferToken(uuid=%q, path=%q, action=%q, ttl_seconds=1800).\n"+
-				"   - The token defaults to 30 minutes (1800s) and can be customized between 10 and 86400 seconds.\n"+
-				"3. For upload (preferred chunked workflow returned in guide.chunked): POST url+'&operation=init' -> POST url+'&operation=chunk&upload_id=...&chunk_index=...' -> POST url+'&operation=merge' (or fallback single-request PUT url).\n"+
-				"4. For download: GET url (supports Range: bytes=start-end and HEAD url).",
-			pathHint, uuidHint, action, uuidHint, pathHint, action,
+			"Use read_file for reads up to 1 MiB per call and write_file for writes up to 4 MiB. Use encoding=base64 for binary content.\n"+
+				"For larger files call transfer_file(uuid=%q, path=%q, action=%q, ttl_seconds=1800). Keep the returned URL private.\n"+
+				"For upload follow guide.chunked: POST url+'&operation=init' -> POST url+'&operation=chunk&upload_id=...&chunk_index=...' -> POST url+'&operation=merge' (or single-request PUT url).\n"+
+				"For download use GET url (supports Range and HEAD).",
+			uuidHint, pathHint, action,
 		)
 		return singleUserPromptResult(builtinPrompts[1].Description, text), true
 
 	case "interactive-shell":
 		text := fmt.Sprintf(
-			"Interactive PTY session on client %s:\n"+
-				"1. Call admin_terminalOpen(uuid=%q, keepalive_seconds=1800) to open a persistent interactive shell (default keepalive: 30 minutes, customizable 10..86400s).\n"+
-				"2. Run commands or interact with TUIs via admin_terminalInput(request_id=..., input=\"...\", append_newline=true, wait_ms=2000). Use ctrl=\"c\" / \"d\" / \"z\" to send control keys.\n"+
-				"3. Poll additional output with admin_terminalRead(request_id=..., wait_ms=2000). Reads and inputs automatically extend the keepalive timer.\n"+
-				"4. Close explicitly with admin_terminalClose(request_id=...) when done.",
-			uuidHint, uuidHint,
+			"Open a persistent shell with terminal(action=\"open\", uuid=%q, keepalive_seconds=1800).\n"+
+				"Use the returned request_id with terminal(action=\"input\", request_id=..., input=\"...\", append_newline=true, wait_ms=2000). Use ctrl for control keys.\n"+
+				"Poll output with terminal(action=\"read\", request_id=..., wait_ms=2000).\n"+
+				"Finish with terminal(action=\"close\", request_id=...).",
+			uuidHint,
 		)
 		return singleUserPromptResult(builtinPrompts[2].Description, text), true
-
-	default:
-		return nil, false
 	}
+	return nil, false
 }
 
 func singleUserPromptResult(description, text string) map[string]any {

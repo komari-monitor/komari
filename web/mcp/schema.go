@@ -3,8 +3,6 @@ package mcp
 import (
 	"crypto/sha1"
 	"encoding/hex"
-	"encoding/json"
-	"slices"
 	"strings"
 
 	"github.com/komari-monitor/komari/pkg/rpc"
@@ -15,21 +13,6 @@ type mcpTool struct {
 	Description string         `json:"description,omitempty"`
 	InputSchema map[string]any `json:"inputSchema"`
 	Annotations map[string]any `json:"annotations,omitempty"`
-}
-
-// redundantPublicAliases mirrors read-only public:* methods that already have a
-// richer common:* counterpart exposed to API key principals.
-var redundantPublicAliases = map[string]struct{}{
-	"public:getMe":                  {},
-	"public:getVersion":             {},
-	"public:getNodesInformation":    {},
-	"public:getClientRecentRecords": {},
-	"public:getRecordsByUUID":       {},
-}
-
-func isRedundantPublicAlias(method string) bool {
-	_, ok := redundantPublicAliases[method]
-	return ok
 }
 
 func mcpToolName(method string) string {
@@ -73,47 +56,144 @@ func resolveRPCMethod(toolName string) string {
 	return ""
 }
 
-func buildVisibleTools(p *rpc.Principal) []mcpTool {
-	methods := rpc.ListRegisteredMethods()
-	tools := make([]mcpTool, 0, len(methods))
-	for _, m := range methods {
-		if isRedundantPublicAlias(m.Method) {
-			continue
-		}
-		if !rpc.CheckPrincipal(p, m.Method) {
-			continue
-		}
-		tools = append(tools, buildMCPTool(m))
-	}
-	return tools
+// Only these shortcuts are advertised. Other registered business methods
+// remain callable through rpc_call and their legacy MCP names.
+type toolRoute struct {
+	name, method string
 }
 
-func buildMCPTool(m rpc.RegisteredMethod) mcpTool {
-	desc := strings.TrimSpace(m.Meta.Summary)
-	if extra := strings.TrimSpace(m.Meta.Description); extra != "" && extra != desc {
-		if desc != "" {
-			desc += "\n\n" + extra
-		} else {
-			desc = extra
+var shortcuts = []toolRoute{
+	{"list_nodes", "common:getNodes"},
+	{"get_node", "admin:getClient"},
+	{"get_status", "common:getNodesLatestStatus"},
+	{"get_traffic", "admin:getClientTraffic"},
+	{"update_node", "admin:editClient"},
+	{"query_metrics", "public:queryMetrics"},
+	{"list_metrics", "public:listMetricDefinitions"},
+	{"get_ping_records", "public:getPingRecords"},
+	{"list_ping_tasks", "public:getPublicPingTasks"},
+	{"exec", "admin:exec"},
+	{"read_file", "admin:fileRead"},
+	{"write_file", "admin:fileWrite"},
+	{"transfer_file", "admin:fileCreateTransferToken"},
+	{"get_task", "admin:getTaskById"},
+	{"get_settings", "admin:getSettings"},
+	{"update_settings", "admin:editSettings"},
+	{"get_logs", "admin:getLogs"},
+	{"send_notification", "admin:sendNotification"},
+}
+
+var terminalActions = []toolRoute{
+	{"open", "admin:terminalOpen"},
+	{"input", "admin:terminalInput"},
+	{"read", "admin:terminalRead"},
+	{"close", "admin:terminalClose"},
+	{"list", "admin:terminalList"},
+	{"list_recoverable", "admin:listRecoverableTerminalSessions"},
+	{"terminate", "admin:terminateTerminalSessions"},
+}
+
+func routeMethod(routes []toolRoute, name string) string {
+	for _, route := range routes {
+		if route.name == name {
+			return route.method
 		}
 	}
-	if m.HasScope && m.Scope != "" {
-		desc += "\n[Scope: " + m.Scope + "]"
-	}
-	if ret := strings.TrimSpace(m.Meta.Returns); ret != "" {
-		desc += "\nReturns: " + ret
-	}
-	if m.Meta.Example != nil {
-		if raw, err := json.Marshal(m.Meta.Example); err == nil {
-			desc += "\nExample: " + string(raw)
+	return ""
+}
+
+func buildVisibleTools(p *rpc.Principal) []mcpTool {
+	authorized := make(map[string]rpc.MethodMeta)
+	for _, m := range rpc.ListRegisteredMethods() {
+		if rpc.CheckPrincipal(p, m.Method) {
+			authorized[m.Method] = m.Meta
 		}
 	}
 
+	tools := make([]mcpTool, 0, len(shortcuts)+2)
+	for _, route := range shortcuts {
+		meta, ok := authorized[route.method]
+		if !ok {
+			continue
+		}
+		desc := meta.Summary
+		switch route.name {
+		case "exec":
+			desc = "Run a shell command on one or more nodes. Defaults to 20s wait and 64 KiB output per node. Set wait_seconds=0 for async."
+		case "update_settings":
+			desc = "Update settings by passing key/value pairs directly."
+		}
+		tools = append(tools, mcpTool{
+			Name:        route.name,
+			Description: desc,
+			InputSchema: buildInputSchema(meta),
+			Annotations: buildToolAnnotations(route.method),
+		})
+	}
+	if terminal, ok := terminalTool(authorized); ok {
+		tools = append(tools, terminal)
+	}
+	return append(tools, rpcCallTool())
+}
+
+func terminalTool(authorized map[string]rpc.MethodMeta) (mcpTool, bool) {
+	// Keep one flat object for MCP clients. Required fields depend on the
+	// selected action and are validated by its RPC handler.
+	var actions []string
+	var merged rpc.MethodMeta
+	seen := make(map[string]bool)
+	for _, route := range terminalActions {
+		meta, ok := authorized[route.method]
+		if !ok {
+			continue
+		}
+		actions = append(actions, route.name)
+		for _, param := range meta.Params {
+			if seen[param.Name] {
+				continue
+			}
+			seen[param.Name] = true
+			param.Required = false
+			switch param.Name {
+			case "uuid":
+				param.Description = "Required for open, optional filter for list and list_recoverable"
+			case "request_id":
+				param.Description = "Session ID from open, required for input, read and close"
+			case "wait_ms":
+				param.Description = "Output wait for input or read (max 30000 ms)"
+			case "cols", "rows":
+				param.Description = "PTY size for open or input"
+			}
+			merged.Params = append(merged.Params, param)
+		}
+	}
+	if len(actions) == 0 {
+		return mcpTool{}, false
+	}
+	merged.Params = append(merged.Params, rpc.ParamMeta{Name: "action", Type: strings.Join(actions, "|"), Required: true})
 	return mcpTool{
-		Name:        mcpToolName(m.Method),
-		Description: desc,
-		InputSchema: buildInputSchema(m.Meta),
-		Annotations: buildToolAnnotations(m.Method),
+		Name:        "terminal",
+		Description: "Manage persistent PTY sessions. Use uuid to open, request_id to interact or close, and request_id or request_ids to terminate recoverable sessions.",
+		InputSchema: buildInputSchema(merged),
+		Annotations: buildToolAnnotations("terminal"),
+	}, true
+}
+
+func rpcCallTool() mcpTool {
+	return mcpTool{
+		Name:        "rpc_call",
+		Description: "Find authorized RPC methods by name or summary (list), inspect a method's schema (describe), or invoke it (call, default).",
+		InputSchema: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"properties": map[string]any{
+				"action": map[string]any{"type": "string", "enum": []string{"list", "describe", "call"}, "default": "call"},
+				"query":  map[string]any{"type": "string", "description": "Optional keyword for list"},
+				"method": map[string]any{"type": "string", "description": "Exact RPC name required for describe and call"},
+				"params": map[string]any{"type": []string{"object", "array"}, "description": "Named or positional RPC arguments for call"},
+			},
+		},
+		Annotations: buildToolAnnotations("rpc_call"),
 	}
 }
 
@@ -180,58 +260,23 @@ func schemaForParamType(rawType string) map[string]any {
 	}
 }
 
-var readOnlyMethods = []string{
-	"common:",
-	"public:",
-	"admin:get",
-	"admin:list",
-	"admin:fileList",
-	"admin:fileStat",
-	"admin:fileRead",
-	"admin:fileSearch",
-	"admin:terminalList",
-	"admin:terminalRead",
-	"admin:testGeoip",
-}
-
-var destructiveMethods = []string{
-	"admin:remove",
-	"admin:delete",
-	"admin:clear",
-	"admin:vacuum",
-	"admin:exec",
-	"admin:fileDelete",
-	"admin:terminalClose",
-	"admin:terminateTerminalSessions",
-	"admin:resetClientTrafficCycle",
-}
-
 func buildToolAnnotations(method string) map[string]any {
-	readOnly := false
-	for _, prefix := range readOnlyMethods {
-		if strings.HasPrefix(method, prefix) {
-			readOnly = true
-			break
-		}
-	}
-	if readOnly {
-		return map[string]any{
-			"readOnlyHint":    true,
-			"destructiveHint": false,
-			"idempotentHint":  true,
-		}
-	}
-
-	destructive := false
-	for _, prefix := range destructiveMethods {
-		if strings.HasPrefix(method, prefix) {
-			destructive = true
-			break
-		}
+	var readOnly, destructive, idempotent bool
+	switch method {
+	case "terminal", "rpc_call", "admin:exec":
+		destructive = true
+	case "admin:fileWrite":
+		destructive, idempotent = true, true
+	case "admin:editClient", "admin:editSettings":
+		idempotent = true
+	case "admin:fileRead", "admin:getClient", "admin:getClientTraffic", "admin:getTaskById", "admin:getSettings", "admin:getLogs":
+		readOnly = true
+	default:
+		readOnly = strings.HasPrefix(method, "common:") || strings.HasPrefix(method, "public:")
 	}
 	return map[string]any{
-		"readOnlyHint":    false,
+		"readOnlyHint":    readOnly,
 		"destructiveHint": destructive,
-		"idempotentHint":  slices.Contains([]string{"admin:fileWrite", "admin:editClient", "admin:editSettings"}, method),
+		"idempotentHint":  readOnly || idempotent,
 	}
 }

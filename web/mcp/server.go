@@ -175,7 +175,7 @@ func processMessage(c *gin.Context, meta *rpc.ContextMeta, msg *rawJSONRPCMessag
 
 	switch msg.Method {
 	case "initialize":
-		return handleInitialize(c, id, msg.Params)
+		return handleInitialize(c, meta.Principal, id, msg.Params)
 	case "ping":
 		return rpc.SuccessResponse(id, map[string]any{})
 	case "tools/list":
@@ -186,10 +186,10 @@ func processMessage(c *gin.Context, meta *rpc.ContextMeta, msg *rawJSONRPCMessag
 		return handleToolCall(c, meta, id, msg.Params)
 	case "prompts/list":
 		return rpc.SuccessResponse(id, map[string]any{
-			"prompts": listPrompts(),
+			"prompts": listPrompts(meta.Principal),
 		})
 	case "prompts/get":
-		return handlePromptGet(id, msg.Params)
+		return handlePromptGet(meta.Principal, id, msg.Params)
 	case "resources/list":
 		return rpc.SuccessResponse(id, map[string]any{
 			"resources": []any{},
@@ -199,7 +199,7 @@ func processMessage(c *gin.Context, meta *rpc.ContextMeta, msg *rawJSONRPCMessag
 	}
 }
 
-func handleInitialize(c *gin.Context, id any, rawParams json.RawMessage) *rpc.JsonRpcResponse {
+func handleInitialize(c *gin.Context, p *rpc.Principal, id any, rawParams json.RawMessage) *rpc.JsonRpcResponse {
 	var params struct {
 		ProtocolVersion string `json:"protocolVersion"`
 	}
@@ -231,11 +231,33 @@ func handleInitialize(c *gin.Context, id any, rawParams json.RawMessage) *rpc.Js
 			"name":    "komari-mcp",
 			"version": version,
 		},
-		"instructions": "Komari MCP reuses your API key scopes and data masking setting. Tool names map directly to Komari JSON-RPC methods (namespace_method). Use admin_exec (synchronous wait_seconds supported, defaults to 20s in MCP) or admin_terminalOpen/Input/Read for persistent interactive shells, admin_fileRead/Write for small files (<=4 MiB), and admin_fileCreateTransferToken for large chunked/direct transfers.",
+		"instructions": instructions(p),
 	})
 }
 
-func handlePromptGet(id any, rawParams json.RawMessage) *rpc.JsonRpcResponse {
+func instructions(p *rpc.Principal) string {
+	lines := []string{
+		"Komari monitors and manages servers. Prefer dedicated tools for node status and metrics. Start with read-only diagnostics and confirm destructive operations with the user.",
+	}
+	if rpc.CheckPrincipal(p, "admin:exec") {
+		lines = append(lines, "Use exec for shell commands and routine filesystem operations. Commands and results are logged. Never embed sensitive file contents.")
+	}
+	if rpc.CheckPrincipal(p, "admin:terminalOpen") {
+		lines = append(lines, "Use terminal for persistent shells, read_file and write_file for text or binary content, and transfer_file for large transfers.")
+	}
+	masking := "disabled"
+	if p.DataMasking {
+		masking = "enabled"
+	}
+	lines = append(lines,
+		"For other operations use rpc_call with action=list to search authorized methods, describe to inspect arguments, or call (default) to invoke a method with params.",
+		"Granted scopes: "+strings.Join(p.APIKeyScopes, ", "),
+		"Data masking: "+masking,
+	)
+	return strings.Join(lines, "\n")
+}
+
+func handlePromptGet(p *rpc.Principal, id any, rawParams json.RawMessage) *rpc.JsonRpcResponse {
 	var params struct {
 		Name      string            `json:"name"`
 		Arguments map[string]string `json:"arguments"`
@@ -243,7 +265,7 @@ func handlePromptGet(id any, rawParams json.RawMessage) *rpc.JsonRpcResponse {
 	if len(bytes.TrimSpace(rawParams)) == 0 || json.Unmarshal(rawParams, &params) != nil || strings.TrimSpace(params.Name) == "" {
 		return rpc.ErrorResponse(id, rpc.InvalidParams, "prompt name is required", nil)
 	}
-	result, ok := getPrompt(params.Name, params.Arguments)
+	result, ok := getPrompt(p, params.Name, params.Arguments)
 	if !ok {
 		return rpc.ErrorResponse(id, rpc.InvalidParams, "unknown prompt: "+params.Name, nil)
 	}
@@ -259,45 +281,68 @@ func handleToolCall(c *gin.Context, meta *rpc.ContextMeta, id any, rawParams jso
 		return rpc.ErrorResponse(id, rpc.InvalidParams, "tool name is required", nil)
 	}
 
-	method := resolveRPCMethod(params.Name)
-	if method == "" {
-		return rpc.ErrorResponse(id, rpc.InvalidParams, "unknown tool: "+params.Name, nil)
+	params.Name = strings.TrimSpace(params.Name)
+	args := params.Arguments
+	if args == nil {
+		args = map[string]any{}
 	}
-	if !rpc.CheckPrincipal(meta.Principal, method) {
-		if rpc.IsUserSessionOnly(method) {
-			return rpc.ErrorResponse(id, rpc.PermissionDenied, fmt.Sprintf("This operation requires an interactive user session (%s)", method), nil)
+	var method string
+	switch params.Name {
+	case "rpc_call":
+		return handleRPCCall(c, meta, id, args)
+	case "terminal":
+		action, _ := args["action"].(string)
+		method = routeMethod(terminalActions, action)
+		if method == "" {
+			return rpc.ErrorResponse(id, rpc.InvalidParams, "missing or unknown terminal action", nil)
 		}
-		reqScope := rpc.RequiredScope(method)
-		if reqScope != "" {
-			return rpc.ErrorResponse(id, rpc.PermissionDenied, fmt.Sprintf("API key lacks required scope %q for %s", reqScope, method), nil)
+		delete(args, "action")
+	default:
+		method = routeMethod(shortcuts, params.Name)
+		if method == "" {
+			// Accept raw RPC and legacy MCP names without advertising them.
+			method = resolveRPCMethod(params.Name)
 		}
-		return rpc.ErrorResponse(id, rpc.PermissionDenied, fmt.Sprintf("API key lacks required permission for %s", method), nil)
+		if method == "" {
+			return rpc.ErrorResponse(id, rpc.InvalidParams, "unknown tool: "+params.Name, nil)
+		}
 	}
 
-	args := make(map[string]any, len(params.Arguments))
-	for k, v := range params.Arguments {
-		args[k] = v
+	if denied := checkToolPermission(meta.Principal, id, method); denied != nil {
+		return denied
 	}
 	if method == "admin:exec" {
-		if _, exists := args["wait_seconds"]; !exists {
-			args["wait_seconds"] = defaultExecWaitSeconds
-		}
-		if _, exists := args["max_output_bytes"]; !exists {
-			args["max_output_bytes"] = defaultExecMaxOutput
-		}
+		applyExecDefaults(args)
 	}
+	return dispatchTool(c, meta, id, method, args)
+}
 
-	rpcReq := &rpc.JsonRpcRequest{
-		Version: rpc.RPC_VERSION,
-		Method:  method,
-		Params:  args,
-		ID:      id,
+func applyExecDefaults(args map[string]any) {
+	if _, exists := args["wait_seconds"]; !exists {
+		args["wait_seconds"] = defaultExecWaitSeconds
 	}
-	rpcResp := jsonRpc.Dispatch(c.Request.Context(), meta, rpcReq)
+	if _, exists := args["max_output_bytes"]; !exists {
+		args["max_output_bytes"] = defaultExecMaxOutput
+	}
+}
+
+func checkToolPermission(p *rpc.Principal, id any, method string) *rpc.JsonRpcResponse {
+	if rpc.CheckPrincipal(p, method) {
+		return nil
+	}
+	if rpc.IsUserSessionOnly(method) {
+		return rpc.ErrorResponse(id, rpc.PermissionDenied, fmt.Sprintf("This operation requires an interactive user session (%s)", method), nil)
+	}
+	if rpc.RequiredRole(method) == rpc.RoleAdmin {
+		return rpc.ErrorResponse(id, rpc.PermissionDenied, fmt.Sprintf("API key lacks required scope %q for %s", rpc.RequiredScope(method), method), nil)
+	}
+	return rpc.ErrorResponse(id, rpc.PermissionDenied, "API key lacks required permission for "+method, nil)
+}
+
+func dispatchTool(c *gin.Context, meta *rpc.ContextMeta, id any, method string, args any) *rpc.JsonRpcResponse {
+	rpcResp := jsonRpc.Dispatch(c.Request.Context(), meta, rpc.NewRequest(id, method, args))
 	if rpcResp == nil {
-		return rpc.SuccessResponse(id, map[string]any{
-			"content": []map[string]any{{"type": "text", "text": "null"}},
-		})
+		return toolSuccess(id, nil)
 	}
 	if rpcResp.Error != nil {
 		errText := fmt.Sprintf("RPC error (%d): %s", rpcResp.Error.Code, rpcResp.Error.Message)
@@ -312,11 +357,15 @@ func handleToolCall(c *gin.Context, meta *rpc.ContextMeta, id any, rawParams jso
 		})
 	}
 
-	text := formatToolResultText(rpcResp.Result)
+	return toolSuccess(id, rpcResp.Result)
+}
+
+func toolSuccess(id, result any) *rpc.JsonRpcResponse {
+	text := formatToolResultText(result)
 	toolResult := map[string]any{
 		"content": []map[string]any{{"type": "text", "text": text}},
 	}
-	if structured, ok := asStructuredObject(rpcResp.Result); ok {
+	if structured, ok := asStructuredObject(result); ok {
 		toolResult["structuredContent"] = structured
 	}
 	return rpc.SuccessResponse(id, toolResult)
