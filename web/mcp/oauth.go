@@ -74,6 +74,7 @@ func resetOAuthInMemoryState() {
 	oauthRegMu.Lock()
 	clear(oauthRegHits)
 	oauthRegMu.Unlock()
+	resetCIMDCache()
 }
 
 func mcpResourceURL(c *gin.Context) string {
@@ -188,11 +189,14 @@ func validateAuthorizeParams(c *gin.Context, clientID, redirectURI, codeChalleng
 	if clientID == "" {
 		return "", "", "invalid_request", "client_id is required"
 	}
-	client, err := accounts.GetMCPOAuthClient(clientID)
+	client, err := resolveOAuthClient(c.Request.Context(), clientID)
 	if err != nil {
+		if isCIMDClientID(clientID) {
+			return "", "", "invalid_client", "invalid client metadata document: " + err.Error()
+		}
 		return "", "", "invalid_client", "unknown client_id"
 	}
-	if redirectURI == "" || !redirectURIAllowed([]string(client.RedirectURIs), redirectURI) {
+	if redirectURI == "" || !redirectURIAllowed(client.RedirectURIs, redirectURI) {
 		return "", "", "invalid_request", "redirect_uri is not registered for this client"
 	}
 	if !isValidPKCEChallenge(codeChallenge) {
@@ -378,16 +382,18 @@ func HandleAuthorizationServerMetadata(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"issuer":                                origin,
-		"authorization_endpoint":                origin + "/api/mcp/oauth/authorize",
-		"token_endpoint":                        origin + "/api/mcp/oauth/token",
-		"registration_endpoint":                 origin + "/api/mcp/oauth/register",
-		"revocation_endpoint":                   origin + "/api/mcp/oauth/revoke",
-		"response_types_supported":              []string{"code"},
-		"grant_types_supported":                 []string{"authorization_code", "refresh_token"},
-		"token_endpoint_auth_methods_supported": []string{"none"},
-		"code_challenge_methods_supported":      []string{"S256"},
-		"scopes_supported":                      supportedScopeIDs(),
+		"issuer":                                     origin,
+		"authorization_endpoint":                     origin + "/api/mcp/oauth/authorize",
+		"token_endpoint":                             origin + "/api/mcp/oauth/token",
+		"registration_endpoint":                      origin + "/api/mcp/oauth/register",
+		"revocation_endpoint":                        origin + "/api/mcp/oauth/revoke",
+		"response_types_supported":                   []string{"code"},
+		"grant_types_supported":                      []string{"authorization_code", "refresh_token"},
+		"token_endpoint_auth_methods_supported":      []string{"none", "client_secret_post", "client_secret_basic"},
+		"revocation_endpoint_auth_methods_supported": []string{"none", "client_secret_post", "client_secret_basic"},
+		"code_challenge_methods_supported":           []string{"S256"},
+		"client_id_metadata_document_supported":      true,
+		"scopes_supported":                           supportedScopeIDs(),
 	})
 }
 
@@ -416,21 +422,30 @@ func HandleOAuthRegister(c *gin.Context) {
 		return
 	}
 
-	client, err := accounts.CreateMCPOAuthClient(req.ClientName, req.RedirectURIs)
+	client, clientSecret, err := accounts.CreateMCPOAuthClientWithAuth(req.ClientName, req.RedirectURIs, req.TokenEndpointAuthMethod)
 	if err != nil {
-		writeOAuthError(c, http.StatusBadRequest, "invalid_redirect_uri", err.Error())
+		errCode := "invalid_redirect_uri"
+		if errors.Is(err, accounts.ErrMCPOAuthAuthMethod) {
+			errCode = "invalid_client_metadata"
+		}
+		writeOAuthError(c, http.StatusBadRequest, errCode, err.Error())
 		return
 	}
 
-	c.JSON(http.StatusCreated, gin.H{
+	resp := gin.H{
 		"client_id":                  client.ClientID,
 		"client_id_issued_at":        client.CreatedAt.Unix(),
 		"client_name":                client.ClientName,
 		"redirect_uris":              []string(client.RedirectURIs),
 		"grant_types":                []string{"authorization_code", "refresh_token"},
 		"response_types":             []string{"code"},
-		"token_endpoint_auth_method": "none",
-	})
+		"token_endpoint_auth_method": client.TokenEndpointAuthMethod,
+	}
+	if clientSecret != "" {
+		resp["client_secret"] = clientSecret
+		resp["client_secret_expires_at"] = 0
+	}
+	c.JSON(http.StatusCreated, resp)
 }
 
 // HandleOAuthAuthorize validates the OAuth 2.1 authorization request and redirects to the consent UI.
@@ -638,6 +653,43 @@ func HandleOAuthDecision(c *gin.Context) {
 	api.RespondSuccess(c, gin.H{"redirect_to": target})
 }
 
+func extractOAuthClientCredentials(c *gin.Context, params map[string]string) (clientID, clientSecret string, usedBasic bool, ok bool) {
+	authHeader := strings.TrimSpace(c.GetHeader("Authorization"))
+	if len(authHeader) >= 6 && strings.EqualFold(authHeader[:6], "Basic ") {
+		usedBasic = true
+		encoded := strings.TrimSpace(authHeader[6:])
+		decoded, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return "", "", true, false
+		}
+		sep := strings.IndexByte(string(decoded), ':')
+		if sep < 0 {
+			return "", "", true, false
+		}
+		rawID := string(decoded[:sep])
+		rawSecret := string(decoded[sep+1:])
+		if unescapedID, err := url.QueryUnescape(rawID); err == nil {
+			clientID = unescapedID
+		} else {
+			clientID = rawID
+		}
+		if unescapedSecret, err := url.QueryUnescape(rawSecret); err == nil {
+			clientSecret = unescapedSecret
+		} else {
+			clientSecret = rawSecret
+		}
+		return strings.TrimSpace(clientID), clientSecret, true, true
+	}
+	return strings.TrimSpace(params["client_id"]), params["client_secret"], false, true
+}
+
+func writeInvalidClientError(c *gin.Context, usedBasic bool) {
+	if usedBasic {
+		c.Header("WWW-Authenticate", `Basic realm="komari-mcp"`)
+	}
+	writeOAuthError(c, http.StatusUnauthorized, "invalid_client", "invalid client credentials")
+}
+
 // HandleOAuthToken exchanges authorization codes or refresh tokens for OAuth 2.1 tokens.
 func HandleOAuthToken(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
@@ -653,14 +705,28 @@ func HandleOAuthToken(c *gin.Context) {
 		return
 	}
 
+	clientID, clientSecret, usedBasic, credOK := extractOAuthClientCredentials(c, params)
+	if !credOK {
+		writeInvalidClientError(c, usedBasic)
+		return
+	}
+
 	grantType := strings.TrimSpace(params["grant_type"])
 	switch grantType {
 	case "authorization_code":
 		code := strings.TrimSpace(params["code"])
-		clientID := strings.TrimSpace(params["client_id"])
 		redirectURI := params["redirect_uri"]
 		codeVerifier := params["code_verifier"]
 		resource := strings.TrimSpace(params["resource"])
+
+		if clientID != "" && !isCIMDClientID(clientID) {
+			if client, err := accounts.GetMCPOAuthClient(clientID); err == nil && client.ClientSecretHash != "" {
+				if !accounts.VerifyMCPOAuthClientSecret(client, clientSecret) {
+					writeInvalidClientError(c, usedBasic)
+					return
+				}
+			}
+		}
 
 		entry, ok := consumeOAuthAuthCode(code)
 		if !ok {
@@ -706,8 +772,22 @@ func HandleOAuthToken(c *gin.Context) {
 
 	case "refresh_token":
 		refreshToken := strings.TrimSpace(params["refresh_token"])
-		clientID := strings.TrimSpace(params["client_id"])
 		resource := strings.TrimSpace(params["resource"])
+
+		if clientID != "" && !isCIMDClientID(clientID) {
+			if client, err := accounts.GetMCPOAuthClient(clientID); err == nil && client.ClientSecretHash != "" {
+				if !accounts.VerifyMCPOAuthClientSecret(client, clientSecret) {
+					writeInvalidClientError(c, usedBasic)
+					return
+				}
+			}
+		} else if clientID == "" && refreshToken != "" {
+			if client, err := accounts.GetMCPOAuthClientByRefreshToken(refreshToken); err == nil && client.ClientSecretHash != "" {
+				writeInvalidClientError(c, usedBasic)
+				return
+			}
+		}
+
 		expectedResource := mcpResourceURL(c)
 		if resource != "" {
 			if expectedResource != "" && !accounts.MCPOAuthResourceMatches(resource, expectedResource) {

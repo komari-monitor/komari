@@ -1,6 +1,7 @@
 package accounts
 
 import (
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net/url"
@@ -21,10 +22,12 @@ const (
 	MCPOAuthAccessTokenPrefix  = "kmo_at_"
 	MCPOAuthRefreshTokenPrefix = "kmo_rt_"
 	MCPOAuthClientIDPrefix     = "kmc_"
+	MCPOAuthClientSecretPrefix = "kms_"
 
 	mcpOAuthAccessRandomLen  = 40
 	mcpOAuthRefreshRandomLen = 48
 	mcpOAuthClientIDLen      = 24
+	mcpOAuthClientSecretLen  = 48
 
 	mcpOAuthDefaultAccessTTL  = 1 * time.Hour
 	mcpOAuthDefaultRefreshTTL = 30 * 24 * time.Hour
@@ -38,6 +41,7 @@ var (
 	ErrMCPOAuthClientNotFound = errors.New("MCP OAuth client not found")
 	ErrMCPOAuthGrantNotFound  = errors.New("MCP OAuth grant not found")
 	ErrMCPOAuthInvalidGrant   = errors.New("invalid or expired OAuth grant")
+	ErrMCPOAuthAuthMethod     = errors.New("unsupported token_endpoint_auth_method")
 )
 
 // MCPOAuthAuthResult holds validated principal metadata for an MCP OAuth access token.
@@ -185,25 +189,80 @@ func cleanupStaleMCPOAuthClients(db *gorm.DB, now time.Time) {
 
 // CreateMCPOAuthClient dynamically registers a new OAuth 2.1 public client.
 func CreateMCPOAuthClient(name string, redirectURIs []string) (*models.MCPOAuthClient, error) {
+	client, _, err := CreateMCPOAuthClientWithAuth(name, redirectURIs, "none")
+	return client, err
+}
+
+// CreateMCPOAuthClientWithAuth dynamically registers a new OAuth 2.1 client supporting
+// "none", "client_secret_post", and "client_secret_basic". When a confidential auth method
+// is chosen, a plaintext client_secret (kms_...) is generated and returned once.
+func CreateMCPOAuthClientWithAuth(name string, redirectURIs []string, tokenEndpointAuthMethod string) (*models.MCPOAuthClient, string, error) {
+	authMethod := strings.ToLower(strings.TrimSpace(tokenEndpointAuthMethod))
+	if authMethod == "" {
+		authMethod = "none"
+	}
+	switch authMethod {
+	case "none", "client_secret_post", "client_secret_basic":
+	default:
+		return nil, "", fmt.Errorf("%w: %q (supported: none, client_secret_post, client_secret_basic)", ErrMCPOAuthAuthMethod, tokenEndpointAuthMethod)
+	}
+
 	validatedURIs, err := ValidateMCPOAuthRedirectURIs(redirectURIs)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	db := dbcore.GetDBInstance()
 	now := time.Now().UTC()
 	cleanupStaleMCPOAuthClients(db, now)
 
+	var (
+		clientSecret     string
+		clientSecretHash string
+	)
+	if authMethod == "client_secret_post" || authMethod == "client_secret_basic" {
+		clientSecret = MCPOAuthClientSecretPrefix + utils.GenerateRandomString(mcpOAuthClientSecretLen)
+		clientSecretHash = HashAPIKey(clientSecret)
+	}
+
 	client := models.MCPOAuthClient{
-		ClientID:     MCPOAuthClientIDPrefix + utils.GenerateRandomString(mcpOAuthClientIDLen),
-		ClientName:   validateMCPOAuthClientName(name),
-		RedirectURIs: models.StringArray(validatedURIs),
-		CreatedAt:    now,
-		UpdatedAt:    now,
+		ClientID:                MCPOAuthClientIDPrefix + utils.GenerateRandomString(mcpOAuthClientIDLen),
+		ClientName:              validateMCPOAuthClientName(name),
+		RedirectURIs:            models.StringArray(validatedURIs),
+		TokenEndpointAuthMethod: authMethod,
+		ClientSecretHash:        clientSecretHash,
+		CreatedAt:               now,
+		UpdatedAt:               now,
 	}
 	if err := db.Create(&client).Error; err != nil {
+		return nil, "", err
+	}
+	return &client, clientSecret, nil
+}
+
+// VerifyMCPOAuthClientSecret checks rawSecret against the client's stored SHA-256 hash in constant time.
+func VerifyMCPOAuthClientSecret(client *models.MCPOAuthClient, rawSecret string) bool {
+	if client == nil || client.ClientSecretHash == "" || rawSecret == "" {
+		return false
+	}
+	gotHash := HashAPIKey(rawSecret)
+	return subtle.ConstantTimeCompare([]byte(gotHash), []byte(client.ClientSecretHash)) == 1
+}
+
+// GetMCPOAuthClientByRefreshToken returns the client registered for the grant currently holding rawRefreshToken.
+func GetMCPOAuthClientByRefreshToken(rawRefreshToken string) (*models.MCPOAuthClient, error) {
+	rawRefreshToken = strings.TrimSpace(rawRefreshToken)
+	if !strings.HasPrefix(rawRefreshToken, MCPOAuthRefreshTokenPrefix) {
+		return nil, ErrMCPOAuthClientNotFound
+	}
+	db := dbcore.GetDBInstance()
+	var grant models.MCPOAuthGrant
+	if err := db.Select("client_id").Where("refresh_token_hash = ? AND revoked_at IS NULL", HashAPIKey(rawRefreshToken)).First(&grant).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrMCPOAuthClientNotFound
+		}
 		return nil, err
 	}
-	return &client, nil
+	return GetMCPOAuthClient(grant.ClientID)
 }
 
 // GetMCPOAuthClient loads a registered MCP OAuth client by its client ID.

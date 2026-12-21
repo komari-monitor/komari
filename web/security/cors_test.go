@@ -147,18 +147,87 @@ func TestCorsMiddlewareSkipsNonAPIPaths(t *testing.T) {
 func TestCorsMiddlewareHandlesOAuthWellKnownPaths(t *testing.T) {
 	setupCORSConfigDB(t, "")
 	router := setupCORSRouter(true, "https://allowed.example")
-	router.GET("/.well-known/oauth-protected-resource", func(c *gin.Context) {
-		c.String(http.StatusOK, "ok")
-	})
+	for _, p := range []string{
+		"/.well-known/oauth-protected-resource",
+		"/.well-known/oauth-protected-resource/api/mcp",
+		"/.well-known/oauth-authorization-server",
+		"/.well-known/oauth-authorization-server/api/mcp",
+		"/.well-known/openid-configuration",
+		"/.well-known/openid-configuration/api/mcp",
+		"/api/mcp",
+		"/api/mcp/oauth/register",
+		"/api/mcp/oauth/token",
+		"/api/mcp/oauth/revoke",
+		"/api/mcp/oauth/authorize/info",
+		"/api/mcp/oauth/decision",
+	} {
+		router.GET(p, func(c *gin.Context) { c.String(http.StatusOK, "ok") })
+		router.POST(p, func(c *gin.Context) { c.String(http.StatusOK, "ok") })
+	}
 
+	// Same/allowlisted origin keeps Access-Control-Allow-Credentials: true.
 	allowed := performCORSRequest(router, http.MethodGet, "/.well-known/oauth-protected-resource", "api.example", "https://allowed.example")
 	if allowed.Code != http.StatusOK || allowed.Header().Get("Access-Control-Allow-Origin") != "https://allowed.example" {
 		t.Fatalf("allowed well-known CORS = %d origin=%q", allowed.Code, allowed.Header().Get("Access-Control-Allow-Origin"))
 	}
+	if allowed.Header().Get("Access-Control-Allow-Credentials") != "true" {
+		t.Fatalf("allowlisted origin should retain credentials header, got %q", allowed.Header().Get("Access-Control-Allow-Credentials"))
+	}
 
-	rejected := performCORSRequest(router, http.MethodGet, "/.well-known/oauth-protected-resource", "api.example", "https://evil.example")
-	if rejected.Code != http.StatusForbidden {
-		t.Fatalf("rejected well-known CORS = %d, want 403", rejected.Code)
+	// Non-cookie public OAuth & MCP endpoints allow external origins without credentials and expose WWW-Authenticate.
+	externalOrigin := "https://gemini.google.com"
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/.well-known/oauth-protected-resource"},
+		{http.MethodGet, "/.well-known/oauth-protected-resource/api/mcp"},
+		{http.MethodGet, "/.well-known/oauth-authorization-server"},
+		{http.MethodGet, "/.well-known/oauth-authorization-server/api/mcp"},
+		{http.MethodGet, "/.well-known/openid-configuration"},
+		{http.MethodGet, "/.well-known/openid-configuration/api/mcp"},
+		{http.MethodGet, "/api/mcp"},
+		{http.MethodPost, "/api/mcp"},
+		{http.MethodPost, "/api/mcp/oauth/register"},
+		{http.MethodPost, "/api/mcp/oauth/token"},
+		{http.MethodPost, "/api/mcp/oauth/revoke"},
+	} {
+		resp := performCORSRequest(router, tc.method, tc.path, "api.example", externalOrigin)
+		if resp.Code != http.StatusOK {
+			t.Fatalf("%s %s with external origin = %d, want 200", tc.method, tc.path, resp.Code)
+		}
+		if got := resp.Header().Get("Access-Control-Allow-Origin"); got != externalOrigin {
+			t.Fatalf("%s %s Access-Control-Allow-Origin = %q, want %q", tc.method, tc.path, got, externalOrigin)
+		}
+		if got := resp.Header().Get("Access-Control-Allow-Credentials"); got != "" {
+			t.Fatalf("%s %s Access-Control-Allow-Credentials = %q, want empty", tc.method, tc.path, got)
+		}
+		if got := resp.Header().Get("Access-Control-Expose-Headers"); !strings.Contains(got, "WWW-Authenticate") {
+			t.Fatalf("%s %s Access-Control-Expose-Headers = %q, missing WWW-Authenticate", tc.method, tc.path, got)
+		}
+
+		preflight := performCORSRequest(router, http.MethodOptions, tc.path, "api.example", externalOrigin)
+		if preflight.Code != http.StatusNoContent {
+			t.Fatalf("OPTIONS %s with external origin = %d, want 204", tc.path, preflight.Code)
+		}
+		if got := preflight.Header().Get("Access-Control-Allow-Credentials"); got != "" {
+			t.Fatalf("OPTIONS %s Access-Control-Allow-Credentials = %q, want empty", tc.path, got)
+		}
+	}
+
+	// Cookie-dependent consent endpoints MUST continue rejecting unknown origins.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/mcp/oauth/authorize/info"},
+		{http.MethodPost, "/api/mcp/oauth/decision"},
+		{http.MethodOptions, "/api/mcp/oauth/decision"},
+	} {
+		resp := performCORSRequest(router, tc.method, tc.path, "api.example", externalOrigin)
+		if resp.Code != http.StatusForbidden {
+			t.Fatalf("%s %s with unknown origin = %d, want 403", tc.method, tc.path, resp.Code)
+		}
 	}
 }
 

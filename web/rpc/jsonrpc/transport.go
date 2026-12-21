@@ -160,7 +160,7 @@ func BuildContextMeta(c *gin.Context) *rpc.ContextMeta {
 }
 
 // RequestOriginFromGin derives the external scheme://host origin from a Gin request,
-// respecting X-Forwarded-Proto and X-Forwarded-Host headers.
+// respecting X-Forwarded-Host, X-Forwarded-Proto, X-Forwarded-Scheme, CF-Visitor, and Forwarded headers.
 func RequestOriginFromGin(c *gin.Context) string {
 	return requestOriginFromGin(c)
 }
@@ -179,11 +179,7 @@ func requestOriginFromGin(c *gin.Context) string {
 	if host == "" || strings.ContainsAny(host, " \t\r\n/\\") {
 		return ""
 	}
-	scheme := strings.TrimSpace(c.GetHeader("X-Forwarded-Proto"))
-	if idx := strings.Index(scheme, ","); idx >= 0 {
-		scheme = strings.TrimSpace(scheme[:idx])
-	}
-	scheme = strings.ToLower(scheme)
+	scheme := extractForwardedScheme(c.Request)
 	if scheme != "http" && scheme != "https" {
 		if c.Request.TLS != nil {
 			scheme = "https"
@@ -192,6 +188,53 @@ func requestOriginFromGin(c *gin.Context) string {
 		}
 	}
 	return scheme + "://" + host
+}
+
+func extractForwardedScheme(r *http.Request) string {
+	if s := normalizeScheme(firstHeaderValue(r.Header.Get("X-Forwarded-Proto"))); s != "" {
+		return s
+	}
+	if s := normalizeScheme(firstHeaderValue(r.Header.Get("X-Forwarded-Scheme"))); s != "" {
+		return s
+	}
+	if cfVisitor := strings.TrimSpace(r.Header.Get("CF-Visitor")); cfVisitor != "" {
+		var parsed struct {
+			Scheme string `json:"scheme"`
+		}
+		if err := json.Unmarshal([]byte(cfVisitor), &parsed); err == nil {
+			if s := normalizeScheme(parsed.Scheme); s != "" {
+				return s
+			}
+		}
+	}
+	if forwarded := firstHeaderValue(r.Header.Get("Forwarded")); forwarded != "" {
+		for _, part := range strings.Split(forwarded, ";") {
+			part = strings.TrimSpace(part)
+			if len(part) >= 6 && strings.EqualFold(part[:6], "proto=") {
+				val := strings.Trim(strings.TrimSpace(part[6:]), `"`)
+				if s := normalizeScheme(val); s != "" {
+					return s
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func firstHeaderValue(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if idx := strings.Index(raw, ","); idx >= 0 {
+		raw = strings.TrimSpace(raw[:idx])
+	}
+	return raw
+}
+
+func normalizeScheme(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "http" || s == "https" {
+		return s
+	}
+	return ""
 }
 
 // buildContextMeta 从 gin.Context 构建 *rpc.ContextMeta。

@@ -34,14 +34,16 @@ type APIKey struct {
 	UpdatedAt   time.Time   `json:"updated_at"`
 }
 
-// MCPOAuthClient represents a dynamically registered MCP OAuth 2.1 public client.
+// MCPOAuthClient represents a dynamically registered MCP OAuth 2.1 client.
 type MCPOAuthClient struct {
-	ClientID     string      `json:"client_id" gorm:"type:varchar(64);primaryKey"`
-	ClientName   string      `json:"client_name" gorm:"type:varchar(120);not null"`
-	RedirectURIs StringArray `json:"redirect_uris" gorm:"type:text"`
-	LastUsedAt   *time.Time  `json:"last_used_at,omitempty" gorm:"type:timestamp"`
-	CreatedAt    time.Time   `json:"created_at"`
-	UpdatedAt    time.Time   `json:"updated_at"`
+	ClientID                string      `json:"client_id" gorm:"type:varchar(64);primaryKey"`
+	ClientName              string      `json:"client_name" gorm:"type:varchar(120);not null"`
+	RedirectURIs            StringArray `json:"redirect_uris" gorm:"type:text"`
+	TokenEndpointAuthMethod string      `json:"token_endpoint_auth_method" gorm:"type:varchar(32);default:'none'"`
+	ClientSecretHash        string      `json:"-" gorm:"type:varchar(64);default:''"`
+	LastUsedAt              *time.Time  `json:"last_used_at,omitempty" gorm:"type:timestamp"`
+	CreatedAt               time.Time   `json:"created_at"`
+	UpdatedAt               time.Time   `json:"updated_at"`
 }
 
 func (MCPOAuthClient) TableName() string {

@@ -68,15 +68,17 @@ func (ctrl *CorsController) Middleware() gin.HandlerFunc {
 
 		origin := c.GetHeader("Origin")
 		allowOrigin := ""
+		allowCredentials := false
 		if origin != "" && (IsAPIKeyRequestWithIP(c.Request, c.ClientIP()) ||
 			OriginMatchesHost(origin, c.Request.Host) ||
 			OriginInAllowlist(origin, corsAllowedOrigins)) {
 			allowOrigin = origin
+			allowCredentials = true
 		}
 
-		authorizationPreflight := origin != "" && allowOrigin == "" && IsAuthorizationPreflight(c.Request)
-		if authorizationPreflight {
+		if origin != "" && allowOrigin == "" && (isPublicMCPOAuthPath(c.Request.URL.Path) || IsAuthorizationPreflight(c.Request)) {
 			allowOrigin = origin
+			allowCredentials = false
 		}
 
 		if allowOrigin != "" {
@@ -84,8 +86,8 @@ func (ctrl *CorsController) Middleware() gin.HandlerFunc {
 			c.Header("Vary", "Origin")
 			c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS")
 			c.Header("Access-Control-Allow-Headers", "Origin, Content-Length, Content-Type, Authorization, Accept, X-CSRF-Token, X-Requested-With, Set-Cookie, X-2FA-Code, X-Two-Factor-Code, X-Recovery-Code, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID")
-			c.Header("Access-Control-Expose-Headers", "Content-Length, Authorization, Set-Cookie, X-Pprof-Truncated, X-Pprof-Preview-Mode, Mcp-Session-Id, MCP-Protocol-Version")
-			if !authorizationPreflight {
+			c.Header("Access-Control-Expose-Headers", "Content-Length, Authorization, Set-Cookie, X-Pprof-Truncated, X-Pprof-Preview-Mode, Mcp-Session-Id, MCP-Protocol-Version, WWW-Authenticate")
+			if allowCredentials {
 				c.Header("Access-Control-Allow-Credentials", "true")
 			}
 			c.Header("Access-Control-Max-Age", "43200") // 12 hours
@@ -110,5 +112,26 @@ func (ctrl *CorsController) Middleware() gin.HandlerFunc {
 }
 
 func isAPIRequestPath(path string) bool {
-	return path == "/api" || strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/.well-known/oauth-")
+	return path == "/api" ||
+		strings.HasPrefix(path, "/api/") ||
+		strings.HasPrefix(path, "/.well-known/oauth-") ||
+		strings.HasPrefix(path, "/.well-known/openid-configuration")
+}
+
+// isPublicMCPOAuthPath returns true for non-cookie MCP / OAuth discovery, DCR, token, and revocation endpoints.
+// Endpoints that rely on browser session cookies (e.g. /api/mcp/oauth/authorize/info and /api/mcp/oauth/decision)
+// MUST NOT be listed here.
+func isPublicMCPOAuthPath(path string) bool {
+	if strings.HasPrefix(path, "/.well-known/oauth-") {
+		return true
+	}
+	if path == "/.well-known/openid-configuration" || strings.HasPrefix(path, "/.well-known/openid-configuration/") {
+		return true
+	}
+	switch path {
+	case "/api/mcp", "/api/mcp/oauth/register", "/api/mcp/oauth/token", "/api/mcp/oauth/revoke":
+		return true
+	default:
+		return false
+	}
 }

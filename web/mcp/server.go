@@ -54,6 +54,9 @@ func HandleHTTP(c *gin.Context) {
 
 	switch c.Request.Method {
 	case http.MethodGet:
+		if _, ok := requireAPIKeyMeta(c); !ok {
+			return
+		}
 		c.Header("Allow", "POST, DELETE")
 		c.JSON(http.StatusMethodNotAllowed, rpc.ErrorResponse(nil, rpc.InvalidRequest, "SSE stream GET is not supported on stateless MCP endpoint; use POST", nil))
 		return

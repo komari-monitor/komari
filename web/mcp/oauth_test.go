@@ -2,9 +2,11 @@ package mcp
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -58,6 +60,9 @@ func setupOAuthTestRouter(t *testing.T) *gin.Engine {
 	r.GET("/.well-known/oauth-protected-resource", HandleProtectedResourceMetadata)
 	r.GET("/.well-known/oauth-protected-resource/api/mcp", HandleProtectedResourceMetadata)
 	r.GET("/.well-known/oauth-authorization-server", HandleAuthorizationServerMetadata)
+	r.GET("/.well-known/oauth-authorization-server/api/mcp", HandleAuthorizationServerMetadata)
+	r.GET("/.well-known/openid-configuration", HandleAuthorizationServerMetadata)
+	r.GET("/.well-known/openid-configuration/api/mcp", HandleAuthorizationServerMetadata)
 	r.POST("/api/mcp/oauth/register", HandleOAuthRegister)
 	r.GET("/api/mcp/oauth/authorize", HandleOAuthAuthorize)
 	r.GET("/api/mcp/oauth/authorize/info", HandleOAuthAuthorizeInfo)
@@ -701,5 +706,486 @@ func TestMCPOAuthRevokeAndAdminAPIKeysMerge(t *testing.T) {
 	}
 	if _, err := accounts.GetMCPOAuthClient(activeClient.ClientID); err != nil {
 		t.Fatalf("expected DCR client with active grant to be kept: %v", err)
+	}
+}
+
+func TestMCPGetUnauthenticatedReturns401WithWWWAuthenticate(t *testing.T) {
+	r := setupOAuthTestRouter(t)
+	user, err := accounts.CreateAccount("mcp-get-admin", "Strong-password1")
+	if err != nil {
+		t.Fatalf("create account: %v", err)
+	}
+	client, err := accounts.CreateMCPOAuthClient("Inspector", []string{"https://inspector.example/cb"})
+	if err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+	baseURL := "https://panel.example.com"
+	_, accessToken, _, err := accounts.CreateMCPOAuthGrant(accounts.CreateMCPOAuthGrantInput{
+		ClientID:   client.ClientID,
+		ClientName: client.ClientName,
+		UserUUID:   user.UUID,
+		Resource:   baseURL + "/api/mcp",
+		Scopes:     []string{rpc.ScopeNodesRead},
+	})
+	if err != nil {
+		t.Fatalf("create grant: %v", err)
+	}
+
+	wUnauth := doReq(r, http.MethodGet, "http://internal:8080/api/mcp", "", "", map[string]string{
+		"X-Forwarded-Host": "panel.example.com",
+		"CF-Visitor":       `{"scheme":"https"}`,
+	})
+	if wUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /api/mcp = %d, want 401", wUnauth.Code)
+	}
+	wantMeta := `resource_metadata="` + baseURL + `/.well-known/oauth-protected-resource/api/mcp"`
+	if got := wUnauth.Header().Get("WWW-Authenticate"); !strings.Contains(got, wantMeta) {
+		t.Fatalf("WWW-Authenticate = %q, missing %s", got, wantMeta)
+	}
+
+	wAuth := doReq(r, http.MethodGet, "http://internal:8080/api/mcp", "", "", map[string]string{
+		"Authorization":    "Bearer " + accessToken,
+		"X-Forwarded-Host": "panel.example.com",
+		"CF-Visitor":       `{"scheme":"https"}`,
+	})
+	if wAuth.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("authenticated GET /api/mcp = %d, want 405", wAuth.Code)
+	}
+}
+
+func TestMCPOAuthDiscoveryAliasesAndForwardedHeaders(t *testing.T) {
+	r := setupOAuthTestRouter(t)
+	_ = config.Set(config.PrivateSiteKey, true)
+	t.Cleanup(func() { _ = config.Set(config.PrivateSiteKey, false) })
+
+	paths := []string{
+		"/.well-known/oauth-authorization-server",
+		"/.well-known/oauth-authorization-server/api/mcp",
+		"/.well-known/openid-configuration",
+		"/.well-known/openid-configuration/api/mcp",
+	}
+
+	headerCases := []struct {
+		name    string
+		headers map[string]string
+		want    string
+	}{
+		{
+			name:    "X-Forwarded-Scheme",
+			headers: map[string]string{"X-Forwarded-Host": "s1.example.com", "X-Forwarded-Scheme": "https"},
+			want:    "https://s1.example.com",
+		},
+		{
+			name:    "CF-Visitor",
+			headers: map[string]string{"X-Forwarded-Host": "s2.example.com", "CF-Visitor": `{"scheme":"https"}`},
+			want:    "https://s2.example.com",
+		},
+		{
+			name:    "Forwarded",
+			headers: map[string]string{"X-Forwarded-Host": "s3.example.com", "Forwarded": `for=192.0.2.1; proto="https"; host=s3.example.com`},
+			want:    "https://s3.example.com",
+		},
+	}
+
+	for _, path := range paths {
+		for _, hc := range headerCases {
+			w := doReq(r, http.MethodGet, "http://internal:8080"+path, "", "", hc.headers)
+			if w.Code != http.StatusOK {
+				t.Fatalf("GET %s (%s) = %d: %s", path, hc.name, w.Code, w.Body.String())
+			}
+			var meta map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &meta); err != nil {
+				t.Fatalf("decode %s: %v", path, err)
+			}
+			if meta["issuer"] != hc.want {
+				t.Fatalf("GET %s (%s) issuer = %v, want %s", path, hc.name, meta["issuer"], hc.want)
+			}
+			if cimd, ok := meta["client_id_metadata_document_supported"].(bool); !ok || !cimd {
+				t.Fatalf("GET %s missing client_id_metadata_document_supported=true: %v", path, meta)
+			}
+			for _, field := range []string{"token_endpoint_auth_methods_supported", "revocation_endpoint_auth_methods_supported"} {
+				raw, _ := json.Marshal(meta[field])
+				s := string(raw)
+				for _, want := range []string{`"none"`, `"client_secret_post"`, `"client_secret_basic"`} {
+					if !strings.Contains(s, want) {
+						t.Fatalf("GET %s %s = %s, missing %s", path, field, s, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestMCPOAuthConfidentialClientsBasicAndPost(t *testing.T) {
+	r := setupOAuthTestRouter(t)
+	user, err := accounts.CreateAccount("oauth-conf-admin", "Strong-password1")
+	if err != nil {
+		t.Fatalf("create account: %v", err)
+	}
+	sessionToken, err := accounts.CreateSession(user.UUID, 3600, "test-ua", "192.0.2.50", "password")
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	sessionCookie := &http.Cookie{Name: "session_token", Value: sessionToken}
+
+	baseURL := "http://panel.test:8080"
+	resourceURL := baseURL + "/api/mcp"
+	redirectURI := "https://gemini.google.com/oauth/callback"
+	verifier, challenge := makePKCEPair("conf-client-verifier-0123456789-ABCDEFGHIJK")
+
+	// Reject unsupported auth method.
+	wBadMethod := doJSONReq(r, http.MethodPost, baseURL+"/api/mcp/oauth/register", map[string]any{
+		"client_name":                "Bad Method",
+		"redirect_uris":              []string{redirectURI},
+		"token_endpoint_auth_method": "private_key_jwt",
+	}, nil)
+	if wBadMethod.Code != http.StatusBadRequest || !strings.Contains(wBadMethod.Body.String(), `"invalid_client_metadata"`) {
+		t.Fatalf("unsupported auth method = %d: %s", wBadMethod.Code, wBadMethod.Body.String())
+	}
+
+	issueAuthCode := func(clientID string) string {
+		t.Helper()
+		w := doJSONReq(r, http.MethodPost, baseURL+"/api/mcp/oauth/decision", map[string]any{
+			"approved":              true,
+			"client_id":             clientID,
+			"redirect_uri":          redirectURI,
+			"code_challenge":        challenge,
+			"code_challenge_method": "S256",
+			"state":                 "conf-state",
+			"resource":              resourceURL,
+			"scopes":                []string{rpc.ScopeNodesRead},
+		}, nil, sessionCookie)
+		if w.Code != http.StatusOK {
+			t.Fatalf("decision approve = %d: %s", w.Code, w.Body.String())
+		}
+		var resp struct {
+			Data struct {
+				RedirectTo string `json:"redirect_to"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode decision: %v", err)
+		}
+		u, _ := url.Parse(resp.Data.RedirectTo)
+		return u.Query().Get("code")
+	}
+
+	for _, method := range []string{"client_secret_basic", "client_secret_post"} {
+		t.Run(method, func(t *testing.T) {
+			wReg := doJSONReq(r, http.MethodPost, baseURL+"/api/mcp/oauth/register", map[string]any{
+				"client_name":                "Gemini " + method,
+				"redirect_uris":              []string{redirectURI},
+				"token_endpoint_auth_method": method,
+			}, nil)
+			if wReg.Code != http.StatusCreated {
+				t.Fatalf("register %s = %d: %s", method, wReg.Code, wReg.Body.String())
+			}
+			var reg struct {
+				ClientID                string `json:"client_id"`
+				ClientSecret            string `json:"client_secret"`
+				ClientSecretExpiresAt   *int   `json:"client_secret_expires_at"`
+				TokenEndpointAuthMethod string `json:"token_endpoint_auth_method"`
+			}
+			if err := json.Unmarshal(wReg.Body.Bytes(), &reg); err != nil {
+				t.Fatalf("decode register: %v", err)
+			}
+			if !strings.HasPrefix(reg.ClientSecret, accounts.MCPOAuthClientSecretPrefix) ||
+				reg.TokenEndpointAuthMethod != method ||
+				reg.ClientSecretExpiresAt == nil || *reg.ClientSecretExpiresAt != 0 {
+				t.Fatalf("unexpected confidential DCR response: %+v", reg)
+			}
+
+			code := issueAuthCode(reg.ClientID)
+			form := url.Values{
+				"grant_type":    {"authorization_code"},
+				"code":          {code},
+				"redirect_uri":  {redirectURI},
+				"code_verifier": {verifier},
+				"resource":      {resourceURL},
+			}
+
+			// Wrong secret -> 401 invalid_client (must NOT consume the valid auth code).
+			var wWrong *httptest.ResponseRecorder
+			if method == "client_secret_basic" {
+				creds := base64.StdEncoding.EncodeToString([]byte(url.QueryEscape(reg.ClientID) + ":" + url.QueryEscape("wrong-secret")))
+				wWrong = doReq(r, http.MethodPost, baseURL+"/api/mcp/oauth/token", form.Encode(), "application/x-www-form-urlencoded", map[string]string{
+					"Authorization": "Basic " + creds,
+				})
+			} else {
+				badForm := url.Values{}
+				for k, v := range form {
+					badForm[k] = v
+				}
+				badForm.Set("client_id", reg.ClientID)
+				badForm.Set("client_secret", "wrong-secret")
+				wWrong = doReq(r, http.MethodPost, baseURL+"/api/mcp/oauth/token", badForm.Encode(), "application/x-www-form-urlencoded", nil)
+			}
+			if wWrong.Code != http.StatusUnauthorized || !strings.Contains(wWrong.Body.String(), `"invalid_client"`) {
+				t.Fatalf("wrong secret = %d: %s", wWrong.Code, wWrong.Body.String())
+			}
+
+			// Valid secret succeeds.
+			var wTok *httptest.ResponseRecorder
+			if method == "client_secret_basic" {
+				creds := base64.StdEncoding.EncodeToString([]byte(url.QueryEscape(reg.ClientID) + ":" + url.QueryEscape(reg.ClientSecret)))
+				wTok = doReq(r, http.MethodPost, baseURL+"/api/mcp/oauth/token", form.Encode(), "application/x-www-form-urlencoded", map[string]string{
+					"Authorization": "Basic " + creds,
+				})
+			} else {
+				goodForm := url.Values{}
+				for k, v := range form {
+					goodForm[k] = v
+				}
+				goodForm.Set("client_id", reg.ClientID)
+				goodForm.Set("client_secret", reg.ClientSecret)
+				wTok = doReq(r, http.MethodPost, baseURL+"/api/mcp/oauth/token", goodForm.Encode(), "application/x-www-form-urlencoded", nil)
+			}
+			if wTok.Code != http.StatusOK {
+				t.Fatalf("valid secret token exchange = %d: %s", wTok.Code, wTok.Body.String())
+			}
+			var tok struct {
+				RefreshToken string `json:"refresh_token"`
+			}
+			if err := json.Unmarshal(wTok.Body.Bytes(), &tok); err != nil {
+				t.Fatalf("decode token: %v", err)
+			}
+
+			// Refresh without client credentials -> 401 invalid_client.
+			refreshNoCred := url.Values{
+				"grant_type":    {"refresh_token"},
+				"refresh_token": {tok.RefreshToken},
+				"resource":      {resourceURL},
+			}
+			wRefNoCred := doReq(r, http.MethodPost, baseURL+"/api/mcp/oauth/token", refreshNoCred.Encode(), "application/x-www-form-urlencoded", nil)
+			if wRefNoCred.Code != http.StatusUnauthorized || !strings.Contains(wRefNoCred.Body.String(), `"invalid_client"`) {
+				t.Fatalf("refresh without credentials = %d: %s", wRefNoCred.Code, wRefNoCred.Body.String())
+			}
+
+			// Refresh with valid credentials succeeds.
+			var wRef *httptest.ResponseRecorder
+			if method == "client_secret_basic" {
+				creds := base64.StdEncoding.EncodeToString([]byte(url.QueryEscape(reg.ClientID) + ":" + url.QueryEscape(reg.ClientSecret)))
+				wRef = doReq(r, http.MethodPost, baseURL+"/api/mcp/oauth/token", refreshNoCred.Encode(), "application/x-www-form-urlencoded", map[string]string{
+					"Authorization": "Basic " + creds,
+				})
+			} else {
+				refreshForm := url.Values{
+					"grant_type":    {"refresh_token"},
+					"refresh_token": {tok.RefreshToken},
+					"client_id":     {reg.ClientID},
+					"client_secret": {reg.ClientSecret},
+					"resource":      {resourceURL},
+				}
+				wRef = doReq(r, http.MethodPost, baseURL+"/api/mcp/oauth/token", refreshForm.Encode(), "application/x-www-form-urlencoded", nil)
+			}
+			if wRef.Code != http.StatusOK {
+				t.Fatalf("refresh with valid secret = %d: %s", wRef.Code, wRef.Body.String())
+			}
+		})
+	}
+}
+
+func TestMCPOAuthCIMDFlowAndSSRFProtection(t *testing.T) {
+	r := setupOAuthTestRouter(t)
+	user, err := accounts.CreateAccount("oauth-cimd-admin", "Strong-password1")
+	if err != nil {
+		t.Fatalf("create account: %v", err)
+	}
+	sessionToken, err := accounts.CreateSession(user.UUID, 3600, "test-ua", "192.0.2.50", "password")
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	sessionCookie := &http.Cookie{Name: "session_token", Value: sessionToken}
+
+	origFetch := cimdFetchFunc
+	origLookup := cimdLookupIPAddr
+	t.Cleanup(func() {
+		cimdFetchFunc = origFetch
+		cimdLookupIPAddr = origLookup
+		resetCIMDCache()
+	})
+
+	const (
+		cimdClientID = "https://client.example.com/oauth/metadata.json"
+		redirectURI  = "https://client.example.com/oauth/callback"
+		baseURL      = "http://panel.test:8080"
+		resourceURL  = "http://panel.test:8080/api/mcp"
+	)
+	fetchCount := 0
+	cimdFetchFunc = func(ctx context.Context, clientID string) ([]byte, error) {
+		fetchCount++
+		switch clientID {
+		case cimdClientID:
+			return json.Marshal(map[string]any{
+				"client_id":                  cimdClientID,
+				"client_name":                "CIMD Gemini Client",
+				"redirect_uris":              []string{redirectURI},
+				"token_endpoint_auth_method": "none",
+			})
+		case "https://mismatch.example.com/oauth/metadata.json":
+			return json.Marshal(map[string]any{
+				"client_id":     "https://other.example.com/oauth/metadata.json",
+				"client_name":   "Evil",
+				"redirect_uris": []string{redirectURI},
+			})
+		case "https://secret-cimd.example.com/oauth/metadata.json":
+			return json.Marshal(map[string]any{
+				"client_id":                  "https://secret-cimd.example.com/oauth/metadata.json",
+				"redirect_uris":              []string{redirectURI},
+				"token_endpoint_auth_method": "client_secret_post",
+			})
+		default:
+			t.Fatalf("unexpected CIMD fetch for %s", clientID)
+			return nil, nil
+		}
+	}
+
+	verifier, challenge := makePKCEPair("cimd-verifier-abcdefghijklmnopqrstuvwxyz012345")
+
+	// 1. SSRF / invalid URLs are rejected before any fetch.
+	for _, badID := range []string{
+		"https://127.0.0.1/metadata.json",
+		"https://10.0.0.5/metadata.json",
+		"https://[::1]/metadata.json",
+		"https://localhost/metadata.json",
+		"https://app.internal/metadata.json",
+		"https://client.example.com/",
+		"https://client.example.com/a/../metadata.json",
+		"https://user:pass@client.example.com/metadata.json",
+		"https://client.example.com/metadata.json#frag",
+	} {
+		q := url.Values{
+			"response_type":         {"code"},
+			"client_id":             {badID},
+			"redirect_uri":          {redirectURI},
+			"code_challenge":        {challenge},
+			"code_challenge_method": {"S256"},
+		}.Encode()
+		w := doReq(r, http.MethodGet, baseURL+"/api/mcp/oauth/authorize?"+q, "", "", nil)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("authorize bad CIMD URL %q = %d, want 400", badID, w.Code)
+		}
+	}
+	if fetchCount != 0 {
+		t.Fatalf("bad CIMD URLs must not invoke fetcher, got %d fetches", fetchCount)
+	}
+
+	// 2. DialContext rejects domains resolving to private/loopback/link-local IPs.
+	for _, badIP := range []string{"127.0.0.1", "10.0.0.1", "192.168.1.10", "169.254.169.254", "::1", "0.0.0.0"} {
+		cimdLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+			return []net.IPAddr{{IP: net.ParseIP(badIP)}}, nil
+		}
+		dialFn := safeCIMDDialContext(&net.Dialer{Timeout: time.Second})
+		if _, err := dialFn(context.Background(), "tcp", "ssrf.example.com:443"); err == nil {
+			t.Fatalf("safeCIMDDialContext allowed private/reserved IP %s", badIP)
+		}
+	}
+
+	// 3. Mismatched client_id and non-"none" auth method are rejected.
+	for _, badDocID := range []string{
+		"https://mismatch.example.com/oauth/metadata.json",
+		"https://secret-cimd.example.com/oauth/metadata.json",
+	} {
+		q := url.Values{
+			"response_type":         {"code"},
+			"client_id":             {badDocID},
+			"redirect_uri":          {redirectURI},
+			"code_challenge":        {challenge},
+			"code_challenge_method": {"S256"},
+		}.Encode()
+		w := doReq(r, http.MethodGet, baseURL+"/api/mcp/oauth/authorize?"+q, "", "", nil)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("authorize invalid CIMD doc %q = %d, want 400", badDocID, w.Code)
+		}
+	}
+
+	// 4. Valid CIMD full flow: authorize -> authorize/info -> decision -> token -> refresh.
+	authQuery := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {cimdClientID},
+		"redirect_uri":          {redirectURI},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"state":                 {"cimd-state"},
+		"scope":                 {"nodes:read"},
+		"resource":              {resourceURL},
+	}.Encode()
+
+	fetchesBefore := fetchCount
+	wAuth := doReq(r, http.MethodGet, baseURL+"/api/mcp/oauth/authorize?"+authQuery, "", "", nil)
+	if wAuth.Code != http.StatusFound {
+		t.Fatalf("CIMD authorize = %d: %s", wAuth.Code, wAuth.Body.String())
+	}
+	wInfo := doReq(r, http.MethodGet, baseURL+"/api/mcp/oauth/authorize/info?"+authQuery, "", "", nil, sessionCookie)
+	if wInfo.Code != http.StatusOK || !strings.Contains(wInfo.Body.String(), `"CIMD Gemini Client"`) {
+		t.Fatalf("CIMD authorize/info = %d: %s", wInfo.Code, wInfo.Body.String())
+	}
+	wDec := doJSONReq(r, http.MethodPost, baseURL+"/api/mcp/oauth/decision", map[string]any{
+		"approved":              true,
+		"client_id":             cimdClientID,
+		"redirect_uri":          redirectURI,
+		"code_challenge":        challenge,
+		"code_challenge_method": "S256",
+		"state":                 "cimd-state",
+		"resource":              resourceURL,
+		"scopes":                []string{rpc.ScopeNodesRead},
+	}, nil, sessionCookie)
+	if wDec.Code != http.StatusOK {
+		t.Fatalf("CIMD decision = %d: %s", wDec.Code, wDec.Body.String())
+	}
+	if fetchCount-fetchesBefore != 1 {
+		t.Fatalf("expected CIMD document to be fetched once and cached, got %d", fetchCount-fetchesBefore)
+	}
+
+	var decResp struct {
+		Data struct {
+			RedirectTo string `json:"redirect_to"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(wDec.Body.Bytes(), &decResp); err != nil {
+		t.Fatalf("decode CIMD decision: %v", err)
+	}
+	u, _ := url.Parse(decResp.Data.RedirectTo)
+	code := u.Query().Get("code")
+	if code == "" {
+		t.Fatalf("CIMD decision missing code: %s", decResp.Data.RedirectTo)
+	}
+
+	tokForm := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"client_id":     {cimdClientID},
+		"redirect_uri":  {redirectURI},
+		"code_verifier": {verifier},
+		"resource":      {resourceURL},
+	}.Encode()
+	wTok := doReq(r, http.MethodPost, baseURL+"/api/mcp/oauth/token", tokForm, "application/x-www-form-urlencoded", nil)
+	if wTok.Code != http.StatusOK {
+		t.Fatalf("CIMD token exchange = %d: %s", wTok.Code, wTok.Body.String())
+	}
+	var tok struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	if err := json.Unmarshal(wTok.Body.Bytes(), &tok); err != nil {
+		t.Fatalf("decode CIMD token: %v", err)
+	}
+
+	wPing := doJSONReq(r, http.MethodPost, baseURL+"/api/mcp", map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "ping",
+	}, map[string]string{"Authorization": "Bearer " + tok.AccessToken})
+	if wPing.Code != http.StatusOK {
+		t.Fatalf("CIMD MCP ping = %d: %s", wPing.Code, wPing.Body.String())
+	}
+
+	refForm := url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {tok.RefreshToken},
+		"client_id":     {cimdClientID},
+		"resource":      {resourceURL},
+	}.Encode()
+	wRef := doReq(r, http.MethodPost, baseURL+"/api/mcp/oauth/token", refForm, "application/x-www-form-urlencoded", nil)
+	if wRef.Code != http.StatusOK {
+		t.Fatalf("CIMD token refresh = %d: %s", wRef.Code, wRef.Body.String())
 	}
 }
