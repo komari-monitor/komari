@@ -159,6 +159,12 @@ func BuildContextMeta(c *gin.Context) *rpc.ContextMeta {
 	return buildContextMeta(c)
 }
 
+// RequestOriginFromGin derives the external scheme://host origin from a Gin request,
+// respecting X-Forwarded-Proto and X-Forwarded-Host headers.
+func RequestOriginFromGin(c *gin.Context) string {
+	return requestOriginFromGin(c)
+}
+
 func requestOriginFromGin(c *gin.Context) string {
 	if c == nil || c.Request == nil {
 		return ""

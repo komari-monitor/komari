@@ -33,3 +33,45 @@ type APIKey struct {
 	CreatedAt   time.Time   `json:"created_at"`
 	UpdatedAt   time.Time   `json:"updated_at"`
 }
+
+// MCPOAuthClient represents a dynamically registered MCP OAuth 2.1 public client.
+type MCPOAuthClient struct {
+	ClientID     string      `json:"client_id" gorm:"type:varchar(64);primaryKey"`
+	ClientName   string      `json:"client_name" gorm:"type:varchar(120);not null"`
+	RedirectURIs StringArray `json:"redirect_uris" gorm:"type:text"`
+	LastUsedAt   *time.Time  `json:"last_used_at,omitempty" gorm:"type:timestamp"`
+	CreatedAt    time.Time   `json:"created_at"`
+	UpdatedAt    time.Time   `json:"updated_at"`
+}
+
+func (MCPOAuthClient) TableName() string {
+	return "mcp_oauth_clients"
+}
+
+// MCPOAuthGrant represents an issued MCP OAuth 2.1 authorization grant with hashed tokens.
+type MCPOAuthGrant struct {
+	ID                   string      `json:"id" gorm:"type:varchar(36);primaryKey"`
+	ClientID             string      `json:"client_id" gorm:"type:varchar(64);index;not null"`
+	ClientName           string      `json:"client_name" gorm:"type:varchar(120);not null"`
+	Description          string      `json:"description" gorm:"type:varchar(500);default:''"`
+	UserUUID             string      `json:"user_uuid" gorm:"type:varchar(36);index;not null"`
+	Resource             string      `json:"resource" gorm:"type:varchar(512);not null"`
+	AccessTokenHash      string      `json:"-" gorm:"type:varchar(64);uniqueIndex;not null"`
+	RefreshTokenHash     string      `json:"-" gorm:"type:varchar(64);uniqueIndex;not null"`
+	PrevRefreshTokenHash string      `json:"-" gorm:"type:varchar(64);index;default:''"`
+	Scopes               StringArray `json:"scopes" gorm:"type:text"`
+	DataMasking          bool        `json:"data_masking" gorm:"default:true"`
+	Enabled              bool        `json:"enabled" gorm:"default:true"`
+	AccessExpiresAt      time.Time   `json:"access_expires_at" gorm:"type:timestamp;not null"`
+	RefreshExpiresAt     *time.Time  `json:"refresh_expires_at,omitempty" gorm:"type:timestamp"`
+	LastUsedAt           *time.Time  `json:"last_used_at,omitempty" gorm:"type:timestamp"`
+	LastUsedIP           string      `json:"last_used_ip" gorm:"type:varchar(100);default:''"`
+	UsageCount           int64       `json:"usage_count" gorm:"default:0"`
+	RevokedAt            *time.Time  `json:"revoked_at,omitempty" gorm:"type:timestamp"`
+	CreatedAt            time.Time   `json:"created_at"`
+	UpdatedAt            time.Time   `json:"updated_at"`
+}
+
+func (MCPOAuthGrant) TableName() string {
+	return "mcp_oauth_grants"
+}

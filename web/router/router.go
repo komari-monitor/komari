@@ -72,10 +72,21 @@ func registerPublicRoutes(r *gin.Engine) {
 	r.GET("/api/rpc2", jsonRpc.OnRpcRequest)
 	r.POST("/api/rpc2", jsonRpc.OnRpcRequest)
 
-	// MCP (Streamable HTTP) 入口：复用 API Key 鉴权与 JSON-RPC 能力。
+	// MCP (Streamable HTTP) 入口：复用 API Key / OAuth 2.1 鉴权与 JSON-RPC 能力。
 	r.GET("/api/mcp", mcp.HandleHTTP)
 	r.POST("/api/mcp", mcp.HandleHTTP)
 	r.DELETE("/api/mcp", mcp.HandleHTTP)
+
+	// MCP OAuth 2.1 元数据与授权端点（受 mcp_enabled 门控）。
+	r.GET("/.well-known/oauth-protected-resource", mcp.HandleProtectedResourceMetadata)
+	r.GET("/.well-known/oauth-protected-resource/api/mcp", mcp.HandleProtectedResourceMetadata)
+	r.GET("/.well-known/oauth-authorization-server", mcp.HandleAuthorizationServerMetadata)
+	r.POST("/api/mcp/oauth/register", mcp.HandleOAuthRegister)
+	r.GET("/api/mcp/oauth/authorize", mcp.HandleOAuthAuthorize)
+	r.GET("/api/mcp/oauth/authorize/info", mcp.HandleOAuthAuthorizeInfo)
+	r.POST("/api/mcp/oauth/decision", mcp.HandleOAuthDecision)
+	r.POST("/api/mcp/oauth/token", mcp.HandleOAuthToken)
+	r.POST("/api/mcp/oauth/revoke", mcp.HandleOAuthRevoke)
 }
 
 // registerAgentRoutes agent（客户端）上报与拉取路由。

@@ -124,8 +124,10 @@ var publicPaths = []string{
 	"/api/recent",
 	"/api/admin",    // 由 RequireRole 处理
 	"/api/clients/", // 由 RequireRole 处理
-	"/api/preview/", // 预览令牌校验后放行
-	"/api/mcp",      // MCP Streamable HTTP 入口（自带 API Key 鉴权与 mcp_enabled 校验）
+	"/api/preview/",       // 预览令牌校验后放行
+	"/api/mcp",            // MCP Streamable HTTP 入口（自带 API Key / OAuth 鉴权与 mcp_enabled 校验）
+	"/api/mcp/oauth/",     // MCP OAuth 2.1 端点（自行校验会话与 mcp_enabled）
+	"/.well-known/oauth-", // OAuth 2.1 / RFC 9728 / RFC 8414 元数据发现
 }
 
 // PrivateSiteMiddleware 私有站点访问控制。

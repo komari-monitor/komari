@@ -144,6 +144,24 @@ func TestCorsMiddlewareSkipsNonAPIPaths(t *testing.T) {
 	}
 }
 
+func TestCorsMiddlewareHandlesOAuthWellKnownPaths(t *testing.T) {
+	setupCORSConfigDB(t, "")
+	router := setupCORSRouter(true, "https://allowed.example")
+	router.GET("/.well-known/oauth-protected-resource", func(c *gin.Context) {
+		c.String(http.StatusOK, "ok")
+	})
+
+	allowed := performCORSRequest(router, http.MethodGet, "/.well-known/oauth-protected-resource", "api.example", "https://allowed.example")
+	if allowed.Code != http.StatusOK || allowed.Header().Get("Access-Control-Allow-Origin") != "https://allowed.example" {
+		t.Fatalf("allowed well-known CORS = %d origin=%q", allowed.Code, allowed.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	rejected := performCORSRequest(router, http.MethodGet, "/.well-known/oauth-protected-resource", "api.example", "https://evil.example")
+	if rejected.Code != http.StatusForbidden {
+		t.Fatalf("rejected well-known CORS = %d, want 403", rejected.Code)
+	}
+}
+
 func setupCORSRouter(enabled bool, allowlist string) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()

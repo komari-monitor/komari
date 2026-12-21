@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/komari-monitor/komari/database/accounts"
 	"github.com/komari-monitor/komari/internal/config"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/utils"
@@ -73,12 +74,21 @@ func HandleHTTP(c *gin.Context) {
 
 func requireAPIKeyMeta(c *gin.Context) (*rpc.ContextMeta, bool) {
 	meta := jsonRpc.BuildContextMeta(c)
-	if meta == nil || meta.Principal == nil || meta.Principal.Type != rpc.PrincipalAPIKey {
-		c.Header("WWW-Authenticate", `Bearer realm="komari-mcp"`)
-		c.JSON(http.StatusUnauthorized, rpc.ErrorResponse(nil, rpc.Unauthenticated, "valid API key required in Authorization: Bearer <key>", nil))
-		return nil, false
+	if meta != nil && meta.Principal != nil && meta.Principal.Type == rpc.PrincipalAPIKey {
+		return meta, true
 	}
-	return meta, true
+	expectedResource := mcpResourceURL(c)
+	if res, ok := accounts.AuthenticateMCPOAuthAccessToken(c.GetHeader("Authorization"), c.ClientIP(), expectedResource, true); ok {
+		if meta == nil {
+			meta = &rpc.ContextMeta{}
+		}
+		meta.Principal = rpc.NewScopedAPIKeyPrincipalWithMasking(res.ID, "MCP OAuth: "+res.ClientName, res.Scopes, res.DataMasking)
+		meta.Permission = rpc.RoleAdmin
+		return meta, true
+	}
+	c.Header("WWW-Authenticate", mcpWWWAuthenticateHeader(c))
+	c.JSON(http.StatusUnauthorized, rpc.ErrorResponse(nil, rpc.Unauthenticated, "valid API key or OAuth access token required in Authorization: Bearer <token>", nil))
+	return nil, false
 }
 
 func handlePOST(c *gin.Context) {

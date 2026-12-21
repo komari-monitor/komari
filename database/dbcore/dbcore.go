@@ -546,6 +546,8 @@ func doInitialize() error {
 		&models.User{},
 		&models.TwoFactorRecoveryCode{},
 		&models.APIKey{},
+		&models.MCPOAuthClient{},
+		&models.MCPOAuthGrant{},
 		&models.Client{},
 		&models.ClientTrafficLedger{},
 		&models.Log{},
