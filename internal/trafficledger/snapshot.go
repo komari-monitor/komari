@@ -12,6 +12,7 @@ type LedgerSnapshot struct {
 	UUID            string     `json:"uuid"`
 	Mode            string     `json:"mode"`
 	ResetDay        int        `json:"reset_day"`
+	ResetTime       string     `json:"reset_time"`
 	IntervalDays    int        `json:"interval_days"`
 	AnchorAt        *time.Time `json:"anchor_at,omitempty"`
 	Timezone        string     `json:"timezone"`
@@ -99,6 +100,7 @@ func snapshotFromModel(row models.ClientTrafficLedger) LedgerSnapshot {
 		UUID:            row.UUID,
 		Mode:            row.Mode,
 		ResetDay:        row.ResetDay,
+		ResetTime:       NormalizeResetTime(row.ResetTime),
 		IntervalDays:    row.IntervalDays,
 		AnchorAt:        cloneTime(row.AnchorAt),
 		Timezone:        row.Timezone,
@@ -135,6 +137,7 @@ func configFromModel(row models.ClientTrafficLedger) CycleConfig {
 	return CycleConfig{
 		Mode:         row.Mode,
 		ResetDay:     row.ResetDay,
+		ResetTime:    NormalizeResetTime(row.ResetTime),
 		IntervalDays: row.IntervalDays,
 		AnchorAt:     cloneTime(row.AnchorAt),
 		Timezone:     row.Timezone,
@@ -146,6 +149,7 @@ func modelFromConfig(uuid string, cfg CycleConfig) models.ClientTrafficLedger {
 		UUID:         uuid,
 		Mode:         cfg.Mode,
 		ResetDay:     cfg.ResetDay,
+		ResetTime:    NormalizeResetTime(cfg.ResetTime),
 		IntervalDays: cfg.IntervalDays,
 		AnchorAt:     cloneTime(cfg.AnchorAt),
 		Timezone:     cfg.Timezone,

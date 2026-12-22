@@ -416,6 +416,7 @@ func (m *Manager) UpdateConfig(ctx context.Context, uuid string, req UpdateConfi
 		return errors.New("client UUID is required")
 	}
 	req.Timezone = strings.TrimSpace(req.Timezone)
+	req.ResetTime = NormalizeResetTime(req.ResetTime)
 	if err := ValidateCycleConfig(req.CycleConfig); err != nil {
 		return err
 	}
@@ -481,6 +482,7 @@ func (m *Manager) UpdateConfig(ctx context.Context, uuid string, req UpdateConfi
 func (m *Manager) applyModeTransitionLocked(row *models.ClientTrafficLedger, oldMode string, req UpdateConfigRequest, latestRaw *v2.Report, now time.Time) ([]ClosedCycleSnapshot, error) {
 	row.Mode = req.Mode
 	row.ResetDay = req.ResetDay
+	row.ResetTime = NormalizeResetTime(req.ResetTime)
 	row.IntervalDays = req.IntervalDays
 	row.AnchorAt = cloneTime(req.AnchorAt)
 	row.Timezone = req.Timezone
@@ -987,7 +989,9 @@ func splitTargetTotal(total, currentUp, currentDown int64) (int64, int64) {
 }
 
 func sameCycleConfig(a, b CycleConfig) bool {
-	return a.Mode == b.Mode && a.ResetDay == b.ResetDay && a.IntervalDays == b.IntervalDays &&
+	return a.Mode == b.Mode && a.ResetDay == b.ResetDay &&
+		NormalizeResetTime(a.ResetTime) == NormalizeResetTime(b.ResetTime) &&
+		a.IntervalDays == b.IntervalDays &&
 		a.Timezone == b.Timezone && sameOptionalTime(a.AnchorAt, b.AnchorAt)
 }
 
@@ -1017,7 +1021,7 @@ func upsertLedgers(tx *gorm.DB, rows []models.ClientTrafficLedger) error {
 		return nil
 	}
 	columns := []string{
-		"mode", "reset_day", "interval_days", "anchor_at", "timezone",
+		"mode", "reset_day", "reset_time", "interval_days", "anchor_at", "timezone",
 		"cycle_start_at", "cycle_end_at", "accumulated_up", "accumulated_down",
 		"offset_up", "offset_down", "has_baseline", "raw_last_up", "raw_last_down",
 		"raw_last_uptime", "raw_last_at", "calibrated_at", "updated_at",

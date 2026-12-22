@@ -10,10 +10,11 @@ import (
 )
 
 const (
-	ModeAgent     = models.TrafficCycleModeAgent
-	ModeMonthly   = models.TrafficCycleModeMonthly
-	ModeFixedDays = models.TrafficCycleModeFixedDays
-	ModeManual    = models.TrafficCycleModeManual
+	ModeAgent        = models.TrafficCycleModeAgent
+	ModeMonthly      = models.TrafficCycleModeMonthly
+	ModeFixedDays    = models.TrafficCycleModeFixedDays
+	ModeManual       = models.TrafficCycleModeManual
+	DefaultResetTime = "00:00:00"
 )
 
 var locationCache sync.Map // map[string]*time.Location
@@ -22,13 +23,50 @@ var locationCache sync.Map // map[string]*time.Location
 type CycleConfig struct {
 	Mode         string     `json:"mode"`
 	ResetDay     int        `json:"reset_day"`
+	ResetTime    string     `json:"reset_time"`
 	IntervalDays int        `json:"interval_days"`
 	AnchorAt     *time.Time `json:"anchor_at"`
 	Timezone     string     `json:"timezone"`
 }
 
 func DefaultCycleConfig() CycleConfig {
-	return CycleConfig{Mode: ModeAgent, ResetDay: 1, IntervalDays: 30}
+	return CycleConfig{Mode: ModeAgent, ResetDay: 1, ResetTime: DefaultResetTime, IntervalDays: 30}
+}
+
+// NormalizeResetTime trims value and defaults empty strings to 00:00:00.
+func NormalizeResetTime(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return DefaultResetTime
+	}
+	return value
+}
+
+// ParseResetTime parses a strict HH:mm:ss string (00:00:00 - 23:59:59).
+// Empty strings default to 00:00:00.
+func ParseResetTime(value string) (hour, minute, sec int, canonical string, err error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, 0, 0, DefaultResetTime, nil
+	}
+	if len(value) != 8 || value[2] != ':' || value[5] != ':' {
+		return 0, 0, 0, "", fmt.Errorf("reset_time must be in HH:mm:ss format")
+	}
+	for i := 0; i < len(value); i++ {
+		if i == 2 || i == 5 {
+			continue
+		}
+		if value[i] < '0' || value[i] > '9' {
+			return 0, 0, 0, "", fmt.Errorf("reset_time must be in HH:mm:ss format")
+		}
+	}
+	hour = int(value[0]-'0')*10 + int(value[1]-'0')
+	minute = int(value[3]-'0')*10 + int(value[4]-'0')
+	sec = int(value[6]-'0')*10 + int(value[7]-'0')
+	if hour > 23 || minute > 59 || sec > 59 {
+		return 0, 0, 0, "", fmt.Errorf("reset_time must be between 00:00:00 and 23:59:59")
+	}
+	return hour, minute, sec, value, nil
 }
 
 func loadLocationCached(zone string) (*time.Location, error) {
@@ -73,6 +111,9 @@ const (
 func ValidateCycleConfig(cfg CycleConfig) error {
 	if cfg.ResetDay < 1 || cfg.ResetDay > 31 {
 		return fmt.Errorf("reset_day must be between 1 and 31")
+	}
+	if _, _, _, _, err := ParseResetTime(cfg.ResetTime); err != nil {
+		return err
 	}
 	if cfg.IntervalDays < 1 {
 		return fmt.Errorf("interval_days must be at least 1")
@@ -125,11 +166,15 @@ func cycleBoundsWithDefault(cfg CycleConfig, defaultTimezone string, at time.Tim
 	var cycleStart, cycleEnd time.Time
 	switch cfg.Mode {
 	case ModeMonthly:
-		cycleStart = monthlyBoundary(localAt.Year(), localAt.Month(), cfg.ResetDay, loc)
-		if localAt.Before(cycleStart) {
-			cycleStart = monthlyBoundary(localAt.Year(), localAt.Month()-1, cfg.ResetDay, loc)
+		hour, minute, sec, _, err := ParseResetTime(cfg.ResetTime)
+		if err != nil {
+			return nil, nil, err
 		}
-		cycleEnd = monthlyBoundary(cycleStart.Year(), cycleStart.Month()+1, cfg.ResetDay, loc)
+		cycleStart = monthlyBoundary(localAt.Year(), localAt.Month(), cfg.ResetDay, hour, minute, sec, loc)
+		if localAt.Before(cycleStart) {
+			cycleStart = monthlyBoundary(localAt.Year(), localAt.Month()-1, cfg.ResetDay, hour, minute, sec, loc)
+		}
+		cycleEnd = monthlyBoundary(cycleStart.Year(), cycleStart.Month()+1, cfg.ResetDay, hour, minute, sec, loc)
 	case ModeFixedDays:
 		anchor := cfg.AnchorAt.In(loc)
 		days := calendarDayDifference(anchor, localAt)
@@ -144,10 +189,10 @@ func cycleBoundsWithDefault(cfg CycleConfig, defaultTimezone string, at time.Tim
 	return &startUTC, &endUTC, nil
 }
 
-func monthlyBoundary(year int, month time.Month, day int, loc *time.Location) time.Time {
+func monthlyBoundary(year int, month time.Month, day, hour, minute, sec int, loc *time.Location) time.Time {
 	first := time.Date(year, month, 1, 0, 0, 0, 0, loc)
 	lastDay := first.AddDate(0, 1, -1).Day()
-	return time.Date(first.Year(), first.Month(), min(day, lastDay), 0, 0, 0, 0, loc)
+	return time.Date(first.Year(), first.Month(), min(day, lastDay), hour, minute, sec, 0, loc)
 }
 
 func calendarDayDifference(anchor, at time.Time) int {

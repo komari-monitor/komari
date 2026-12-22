@@ -333,3 +333,100 @@ func TestTrafficAdminRPCPreserveCurrentUsage(t *testing.T) {
 		t.Fatalf("audit log missing initial_offset: %#v", entry)
 	}
 }
+
+func TestTrafficAdminRPCMonthlyResetTime(t *testing.T) {
+	ctx := testAuditContext("192.0.2.51", "traffic-admin")
+	if err := trafficledger.Initialize(context.Background()); err != nil {
+		t.Fatalf("initialize traffic ledger: %v", err)
+	}
+	uuid, _, err := clients.CreateClientWithName("Traffic Reset Time Node")
+	if err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = trafficledger.DeleteClient(uuid)
+		_ = clients.DeleteClient(uuid)
+	})
+
+	if _, rpcErr := adminUpdateClientTrafficConfig(ctx, &rpc.JsonRpcRequest{
+		Version: rpc.RPC_VERSION,
+		Method:  "admin:updateClientTrafficConfig",
+		Params: map[string]any{
+			"uuid":          uuid,
+			"mode":          "monthly",
+			"reset_day":     15,
+			"reset_time":    "18:30:45",
+			"interval_days": 30,
+			"timezone":      "Asia/Shanghai",
+		},
+	}); rpcErr != nil {
+		t.Fatalf("update monthly reset_time: %v", rpcErr)
+	}
+
+	result, rpcErr := adminGetClientTraffic(ctx, &rpc.JsonRpcRequest{
+		Version: rpc.RPC_VERSION,
+		Method:  "admin:getClientTraffic",
+		Params:  map[string]any{"uuid": uuid},
+	})
+	if rpcErr != nil {
+		t.Fatalf("get traffic: %v", rpcErr)
+	}
+	resp := result.(clientTrafficResponse)
+	if resp.ResetTime != "18:30:45" || resp.ResetDay != 15 || resp.Timezone != "Asia/Shanghai" {
+		t.Fatalf("unexpected monthly response: %+v", resp)
+	}
+	if resp.CycleStartAt == nil || resp.CycleEndAt == nil {
+		t.Fatalf("expected cycle bounds to be set: %+v", resp)
+	}
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	if startLocal := resp.CycleStartAt.In(loc); startLocal.Day() != 15 || startLocal.Hour() != 18 || startLocal.Minute() != 30 || startLocal.Second() != 45 {
+		t.Fatalf("cycle start local = %s, want day 15 18:30:45", startLocal)
+	}
+	if endLocal := resp.CycleEndAt.In(loc); endLocal.Day() != 15 || endLocal.Hour() != 18 || endLocal.Minute() != 30 || endLocal.Second() != 45 {
+		t.Fatalf("cycle end local = %s, want day 15 18:30:45", endLocal)
+	}
+	if entry := latestAuditLog(t); !strings.Contains(entry.Message, "reset_time=18:30:45") {
+		t.Fatalf("audit log missing reset_time: %#v", entry)
+	}
+
+	// Reject malformed reset_time.
+	if _, rpcErr := adminUpdateClientTrafficConfig(ctx, &rpc.JsonRpcRequest{
+		Version: rpc.RPC_VERSION,
+		Method:  "admin:updateClientTrafficConfig",
+		Params: map[string]any{
+			"uuid":          uuid,
+			"mode":          "monthly",
+			"reset_day":     15,
+			"reset_time":    "18:30",
+			"interval_days": 30,
+		},
+	}); rpcErr == nil || rpcErr.Code != rpc.InvalidParams {
+		t.Fatalf("malformed reset_time error = %#v, want InvalidParams", rpcErr)
+	}
+
+	// Omitting reset_time falls back to 00:00:00.
+	if _, rpcErr := adminUpdateClientTrafficConfig(ctx, &rpc.JsonRpcRequest{
+		Version: rpc.RPC_VERSION,
+		Method:  "admin:updateClientTrafficConfig",
+		Params: map[string]any{
+			"uuid":          uuid,
+			"mode":          "monthly",
+			"reset_day":     15,
+			"interval_days": 30,
+			"timezone":      "Asia/Shanghai",
+		},
+	}); rpcErr != nil {
+		t.Fatalf("update monthly default reset_time: %v", rpcErr)
+	}
+	result, rpcErr = adminGetClientTraffic(ctx, &rpc.JsonRpcRequest{
+		Version: rpc.RPC_VERSION,
+		Method:  "admin:getClientTraffic",
+		Params:  map[string]any{"uuid": uuid},
+	})
+	if rpcErr != nil {
+		t.Fatalf("get default traffic: %v", rpcErr)
+	}
+	if got := result.(clientTrafficResponse).ResetTime; got != "00:00:00" {
+		t.Fatalf("default reset_time = %q, want 00:00:00", got)
+	}
+}

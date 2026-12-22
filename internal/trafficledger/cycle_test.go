@@ -93,6 +93,11 @@ func TestValidateCycleConfig(t *testing.T) {
 		want bool
 	}{
 		{name: "monthly reset day", cfg: CycleConfig{Mode: ModeMonthly, ResetDay: 0, IntervalDays: 30}, want: true},
+		{name: "monthly reset time format", cfg: CycleConfig{Mode: ModeMonthly, ResetDay: 15, ResetTime: "18:30", IntervalDays: 30}, want: true},
+		{name: "monthly reset time hour bounds", cfg: CycleConfig{Mode: ModeMonthly, ResetDay: 15, ResetTime: "24:00:00", IntervalDays: 30}, want: true},
+		{name: "monthly reset time minute bounds", cfg: CycleConfig{Mode: ModeMonthly, ResetDay: 15, ResetTime: "12:60:00", IntervalDays: 30}, want: true},
+		{name: "monthly reset time second bounds", cfg: CycleConfig{Mode: ModeMonthly, ResetDay: 15, ResetTime: "12:00:60", IntervalDays: 30}, want: true},
+		{name: "monthly reset time valid", cfg: CycleConfig{Mode: ModeMonthly, ResetDay: 15, ResetTime: "18:30:45", IntervalDays: 30}},
 		{name: "fixed interval", cfg: CycleConfig{Mode: ModeFixedDays, ResetDay: 1, IntervalDays: 0}, want: true},
 		{name: "fixed anchor", cfg: CycleConfig{Mode: ModeFixedDays, ResetDay: 1, IntervalDays: 7}, want: true},
 		{name: "timezone", cfg: CycleConfig{Mode: ModeAgent, ResetDay: 1, IntervalDays: 30, Timezone: "Not/AZone"}, want: true},
@@ -104,5 +109,77 @@ func TestValidateCycleConfig(t *testing.T) {
 				t.Fatalf("ValidateCycleConfig() error = %v, want error %v", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestMonthlyCycleBoundsWithResetTime(t *testing.T) {
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := CycleConfig{Mode: ModeMonthly, ResetDay: 15, ResetTime: "18:30:45", IntervalDays: 30, Timezone: "Asia/Shanghai"}
+
+	before := time.Date(2026, 12, 15, 18, 30, 44, 0, loc)
+	start, end, err := CycleBounds(cfg, before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantStart := time.Date(2026, 11, 15, 18, 30, 45, 0, loc).UTC()
+	wantEnd := time.Date(2026, 12, 15, 18, 30, 45, 0, loc).UTC()
+	if !start.Equal(wantStart) || !end.Equal(wantEnd) {
+		t.Fatalf("before boundary bounds = %s .. %s, want %s .. %s", start, end, wantStart, wantEnd)
+	}
+
+	atBoundary := time.Date(2026, 12, 15, 18, 30, 45, 0, loc)
+	start, end, err = CycleBounds(cfg, atBoundary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantStart = time.Date(2026, 12, 15, 18, 30, 45, 0, loc).UTC()
+	wantEnd = time.Date(2027, 1, 15, 18, 30, 45, 0, loc).UTC()
+	if !start.Equal(wantStart) || !end.Equal(wantEnd) {
+		t.Fatalf("at boundary bounds = %s .. %s, want %s .. %s", start, end, wantStart, wantEnd)
+	}
+}
+
+func TestMonthlyCycleBoundsWithResetTimeClampsShortMonth(t *testing.T) {
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := CycleConfig{Mode: ModeMonthly, ResetDay: 31, ResetTime: "18:30:45", IntervalDays: 30, Timezone: "Asia/Shanghai"}
+
+	before := time.Date(2024, 2, 29, 18, 30, 44, 0, loc)
+	start, end, err := CycleBounds(cfg, before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantStart := time.Date(2024, 1, 31, 18, 30, 45, 0, loc).UTC()
+	wantEnd := time.Date(2024, 2, 29, 18, 30, 45, 0, loc).UTC()
+	if !start.Equal(wantStart) || !end.Equal(wantEnd) {
+		t.Fatalf("short month before boundary = %s .. %s, want %s .. %s", start, end, wantStart, wantEnd)
+	}
+
+	atBoundary := time.Date(2024, 2, 29, 18, 30, 45, 0, loc)
+	start, end, err = CycleBounds(cfg, atBoundary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantStart = time.Date(2024, 2, 29, 18, 30, 45, 0, loc).UTC()
+	wantEnd = time.Date(2024, 3, 31, 18, 30, 45, 0, loc).UTC()
+	if !start.Equal(wantStart) || !end.Equal(wantEnd) {
+		t.Fatalf("short month at boundary = %s .. %s, want %s .. %s", start, end, wantStart, wantEnd)
+	}
+}
+
+func TestSameCycleConfigNormalizesEmptyResetTime(t *testing.T) {
+	a := CycleConfig{Mode: ModeMonthly, ResetDay: 15, ResetTime: "", IntervalDays: 30, Timezone: "Asia/Shanghai"}
+	b := CycleConfig{Mode: ModeMonthly, ResetDay: 15, ResetTime: "00:00:00", IntervalDays: 30, Timezone: "Asia/Shanghai"}
+	if !sameCycleConfig(a, b) {
+		t.Fatalf("expected empty reset_time to match %s", DefaultResetTime)
+	}
+	c := CycleConfig{Mode: ModeMonthly, ResetDay: 15, ResetTime: "18:30:45", IntervalDays: 30, Timezone: "Asia/Shanghai"}
+	if sameCycleConfig(b, c) {
+		t.Fatalf("expected differing reset_time values not to match")
 	}
 }

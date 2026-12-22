@@ -34,6 +34,7 @@ func init() {
 			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
 			{Name: "mode", Type: "string", Required: true, Description: "Cycle mode: agent | monthly | fixed_days"},
 			{Name: "reset_day", Type: "integer", Description: "Day of month (1-31) when mode=monthly"},
+			{Name: "reset_time", Type: "string", Description: "Time of day (HH:mm:ss) when mode=monthly, defaults to 00:00:00"},
 			{Name: "interval_days", Type: "integer", Description: "Cycle length in days when mode=fixed_days"},
 			{Name: "anchor_date", Type: "string", Description: "Cycle start date (YYYY-MM-DD)"},
 			{Name: "anchor_at", Type: "string", Description: "Cycle start RFC3339 timestamp"},
@@ -74,6 +75,7 @@ type clientTrafficResponse struct {
 	UUID                   string     `json:"uuid"`
 	Mode                   string     `json:"mode"`
 	ResetDay               int        `json:"reset_day"`
+	ResetTime              string     `json:"reset_time"`
 	IntervalDays           int        `json:"interval_days"`
 	AnchorAt               *time.Time `json:"anchor_at,omitempty"`
 	AnchorDate             string     `json:"anchor_date,omitempty"`
@@ -159,6 +161,7 @@ func adminGetClientTraffic(ctx context.Context, req *rpc.JsonRpcRequest) (any, *
 		UUID:             params.UUID,
 		Mode:             trafficledger.ModeAgent,
 		ResetDay:         1,
+		ResetTime:        trafficledger.DefaultResetTime,
 		IntervalDays:     30,
 		EffectiveUp:      display.Up,
 		EffectiveDown:    display.Down,
@@ -171,6 +174,7 @@ func adminGetClientTraffic(ctx context.Context, req *rpc.JsonRpcRequest) (any, *
 	if snap, ok := trafficledger.Get(params.UUID); ok {
 		resp.Mode = snap.Mode
 		resp.ResetDay = snap.ResetDay
+		resp.ResetTime = trafficledger.NormalizeResetTime(snap.ResetTime)
 		resp.IntervalDays = snap.IntervalDays
 		resp.AnchorAt = snap.AnchorAt
 		resp.Timezone = snap.Timezone
@@ -250,6 +254,7 @@ func adminUpdateClientTrafficConfig(ctx context.Context, req *rpc.JsonRpcRequest
 		UUID                 string     `json:"uuid"`
 		Mode                 string     `json:"mode"`
 		ResetDay             int        `json:"reset_day"`
+		ResetTime            string     `json:"reset_time"`
 		IntervalDays         int        `json:"interval_days"`
 		AnchorAt             *time.Time `json:"anchor_at"`
 		AnchorDate           string     `json:"anchor_date"`
@@ -262,6 +267,7 @@ func adminUpdateClientTrafficConfig(ctx context.Context, req *rpc.JsonRpcRequest
 		return nil, rpc.MakeError(rpc.InvalidParams, "uuid and traffic cycle configuration are required", nil)
 	}
 	params.Mode = strings.ToLower(strings.TrimSpace(params.Mode))
+	params.ResetTime = trafficledger.NormalizeResetTime(params.ResetTime)
 	params.Timezone = strings.TrimSpace(params.Timezone)
 
 	client, err := clients.GetClientByUUID(params.UUID)
@@ -292,6 +298,7 @@ func adminUpdateClientTrafficConfig(ctx context.Context, req *rpc.JsonRpcRequest
 		CycleConfig: trafficledger.CycleConfig{
 			Mode:         params.Mode,
 			ResetDay:     params.ResetDay,
+			ResetTime:    params.ResetTime,
 			IntervalDays: params.IntervalDays,
 			AnchorAt:     anchorAt,
 			Timezone:     params.Timezone,
@@ -321,7 +328,7 @@ func adminUpdateClientTrafficConfig(ctx context.Context, req *rpc.JsonRpcRequest
 	actor, ip := auditActor(ctx)
 	details := []string{fmt.Sprintf("mode=%s", params.Mode)}
 	if params.Mode == trafficledger.ModeMonthly {
-		details = append(details, fmt.Sprintf("reset_day=%d", params.ResetDay))
+		details = append(details, fmt.Sprintf("reset_day=%d", params.ResetDay), "reset_time="+params.ResetTime)
 	} else if params.Mode == trafficledger.ModeFixedDays {
 		details = append(details, fmt.Sprintf("interval_days=%d", params.IntervalDays))
 	}
