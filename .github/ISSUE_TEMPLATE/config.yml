@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 文档与使用指南 / Documentation
+    url: https://github.com/komari-monitor/komari-document
+    about: 提问前请先查阅官方文档 / Please check the documentation before opening an issue.
+  - name: 主题市场与第三方主题 / Theme Market
+    url: https://github.com/komari-monitor/theme-market/issues
+    about: 第三方主题上架、署名或主题本身的问题请提交到主题市场或对应主题仓库 / Submit theme market requests or third-party theme issues here.
+  - name: Agent 问题反馈 / komari-agent Issues
+    url: https://github.com/komari-monitor/komari-agent/issues
+    about: 若已确认为独立被控端问题，也可直接反馈至 komari-agent / Report confirmed agent-only issues directly to komari-agent.

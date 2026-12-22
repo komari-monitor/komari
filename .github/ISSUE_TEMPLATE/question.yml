@@ -1,0 +1,19 @@
+name: Question / 咨询与其他
+description: 使用疑问或不适合上述模板的问题 / Questions or general issues
+title: "[QUESTION] "
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题说明 / Description
+      description: 请简明扼要地描述你的疑问或需要协助的内容
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: 相关环境与上下文 / Context
+      description: 可选：Komari 版本、部署方式、相关配置或已尝试的做法
+    validations:
+      required: false
