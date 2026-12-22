@@ -142,7 +142,8 @@ var (
 	twoFAUserLimiter = newSlidingWindowLimiter(securityRateLimitWindow, max2FAFailedAttempts)
 	twoFAIPLimiter   = newSlidingWindowLimiter(securityRateLimitWindow, 15)
 
-	apiKeyIPLimiter = newSlidingWindowLimiter(securityRateLimitWindow, 30)
+	apiKeyIPLimiter   = newSlidingWindowLimiter(securityRateLimitWindow, 30)
+	mcpOAuthIPLimiter = newSlidingWindowLimiter(securityRateLimitWindow, 30)
 )
 
 func normalizeGuardIP(raw string) string {
@@ -279,6 +280,33 @@ func ResetAPIKeyRateLimit(clientIP string) {
 	apiKeyIPLimiter.Reset(normIP)
 }
 
+// CheckMCPOAuthRateLimit checks whether a client IP is temporarily blocked after repeated invalid MCP OAuth tokens.
+func CheckMCPOAuthRateLimit(clientIP string) (bool, int) {
+	normIP := normalizeGuardIP(clientIP)
+	if normIP == "" {
+		return false, 0
+	}
+	return mcpOAuthIPLimiter.Check(normIP, time.Now().UTC())
+}
+
+// RecordMCPOAuthFailure records a rejected MCP OAuth access token attempt from clientIP.
+func RecordMCPOAuthFailure(clientIP string) {
+	normIP := normalizeGuardIP(clientIP)
+	if normIP == "" {
+		return
+	}
+	mcpOAuthIPLimiter.Record(normIP, time.Now().UTC())
+}
+
+// ResetMCPOAuthRateLimit clears the failed MCP OAuth attempt counter for clientIP.
+func ResetMCPOAuthRateLimit(clientIP string) {
+	normIP := normalizeGuardIP(clientIP)
+	if normIP == "" {
+		return
+	}
+	mcpOAuthIPLimiter.Reset(normIP)
+}
+
 // ResetAllSecurityRateLimits clears all in-memory security rate-limit buckets.
 func ResetAllSecurityRateLimits() {
 	loginIPLimiter.ResetAll()
@@ -287,6 +315,7 @@ func ResetAllSecurityRateLimits() {
 	twoFAUserLimiter.ResetAll()
 	twoFAIPLimiter.ResetAll()
 	apiKeyIPLimiter.ResetAll()
+	mcpOAuthIPLimiter.ResetAll()
 
 	apiKeyAuditMu.Lock()
 	clear(apiKeyAuditLastLogged)

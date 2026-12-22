@@ -40,8 +40,9 @@ const (
 var (
 	ErrMCPOAuthClientNotFound = errors.New("MCP OAuth client not found")
 	ErrMCPOAuthGrantNotFound  = errors.New("MCP OAuth grant not found")
-	ErrMCPOAuthInvalidGrant   = errors.New("invalid or expired OAuth grant")
-	ErrMCPOAuthAuthMethod     = errors.New("unsupported token_endpoint_auth_method")
+	ErrMCPOAuthInvalidGrant = errors.New("invalid or expired OAuth grant")
+	ErrMCPOAuthRateLimited  = errors.New("too many invalid MCP OAuth token attempts")
+	ErrMCPOAuthAuthMethod   = errors.New("unsupported token_endpoint_auth_method")
 )
 
 // MCPOAuthAuthResult holds validated principal metadata for an MCP OAuth access token.
@@ -372,34 +373,54 @@ func CreateMCPOAuthGrant(in CreateMCPOAuthGrantInput) (*models.MCPOAuthGrant, st
 	return &grant, accessToken, refreshToken, nil
 }
 
+func extractBearerToken(authHeader string) (string, bool) {
+	const bearerScheme = "Bearer "
+	if len(authHeader) < len(bearerScheme) || !strings.EqualFold(authHeader[:len(bearerScheme)], bearerScheme) {
+		return "", false
+	}
+	return strings.TrimSpace(authHeader[len(bearerScheme):]), true
+}
+
 // AuthenticateMCPOAuthAccessToken validates a Bearer kmo_at_ token bound to expectedResource.
 func AuthenticateMCPOAuthAccessToken(authHeader, clientIP, expectedResource string, recordUsage bool) (*MCPOAuthAuthResult, bool) {
-	const bearerPrefix = "Bearer "
-	if !strings.HasPrefix(authHeader, bearerPrefix) {
-		return nil, false
-	}
-	rawToken := strings.TrimSpace(authHeader[len(bearerPrefix):])
-	if !strings.HasPrefix(rawToken, MCPOAuthAccessTokenPrefix) {
-		return nil, false
+	res, _, err := AuthenticateMCPOAuthAccessTokenChecked(authHeader, clientIP, expectedResource, recordUsage)
+	return res, err == nil && res != nil
+}
+
+// AuthenticateMCPOAuthAccessTokenChecked validates a Bearer kmo_at_ token bound to expectedResource
+// and distinguishes temporary IP rate limiting (ErrMCPOAuthRateLimited with retryAfter seconds)
+// from invalid, expired, revoked, or mismatched tokens.
+func AuthenticateMCPOAuthAccessTokenChecked(authHeader, clientIP, expectedResource string, recordUsage bool) (*MCPOAuthAuthResult, int, error) {
+	rawToken, ok := extractBearerToken(authHeader)
+	if !ok || !strings.HasPrefix(rawToken, MCPOAuthAccessTokenPrefix) {
+		return nil, 0, ErrMCPOAuthInvalidGrant
 	}
 	if clientIP != "" {
-		if limited, _ := CheckAPIKeyRateLimit(clientIP); limited {
-			return nil, false
+		if limited, retryAfter := CheckMCPOAuthRateLimit(clientIP); limited {
+			if recordUsage && shouldAuditAPIKeyRejection("mcp_oauth_ratelimit", "rate_limited", clientIP, time.Now().UTC()) {
+				auditlog.Log(
+					clientIP,
+					"mcp_oauth_ratelimit",
+					fmt.Sprintf("MCP OAuth requests rate-limited: retry_after=%ds", retryAfter),
+					"warn",
+				)
+			}
+			return nil, retryAfter, ErrMCPOAuthRateLimited
 		}
 	}
 
 	db := dbcore.GetDBInstanceIfInitialized()
 	if db == nil {
-		return nil, false
+		return nil, 0, ErrMCPOAuthInvalidGrant
 	}
 
 	tokenHash := HashAPIKey(rawToken)
 	var grant models.MCPOAuthGrant
 	if err := db.Where("access_token_hash = ?", tokenHash).First(&grant).Error; err != nil {
 		if clientIP != "" {
-			RecordAPIKeyFailure(clientIP)
+			RecordMCPOAuthFailure(clientIP)
 		}
-		return nil, false
+		return nil, 0, ErrMCPOAuthInvalidGrant
 	}
 
 	now := time.Now().UTC()
@@ -418,7 +439,7 @@ func AuthenticateMCPOAuthAccessToken(authHeader, clientIP, expectedResource stri
 	}
 	if rejectReason != "" {
 		if clientIP != "" {
-			RecordAPIKeyFailure(clientIP)
+			RecordMCPOAuthFailure(clientIP)
 		}
 		if recordUsage && shouldAuditAPIKeyRejection(grant.ID, rejectReason, clientIP, now) {
 			auditlog.Log(
@@ -428,7 +449,7 @@ func AuthenticateMCPOAuthAccessToken(authHeader, clientIP, expectedResource stri
 				"warn",
 			)
 		}
-		return nil, false
+		return nil, 0, ErrMCPOAuthInvalidGrant
 	}
 
 	if recordUsage {
@@ -450,7 +471,7 @@ func AuthenticateMCPOAuthAccessToken(authHeader, clientIP, expectedResource stri
 		Resource:    grant.Resource,
 		Scopes:      []string(grant.Scopes),
 		DataMasking: grant.DataMasking,
-	}, true
+	}, 0, nil
 }
 
 // RefreshMCPOAuthGrant rotates an OAuth refresh token and revokes the grant on replay detection.

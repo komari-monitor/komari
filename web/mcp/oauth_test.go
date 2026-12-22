@@ -23,6 +23,7 @@ import (
 	"github.com/komari-monitor/komari/web/api"
 	"github.com/komari-monitor/komari/web/api/admin"
 	jsonRpc "github.com/komari-monitor/komari/web/rpc/jsonrpc"
+	"github.com/komari-monitor/komari/web/security"
 )
 
 func setupOAuthTestRouter(t *testing.T) *gin.Engine {
@@ -1187,5 +1188,104 @@ func TestMCPOAuthCIMDFlowAndSSRFProtection(t *testing.T) {
 	wRef := doReq(r, http.MethodPost, baseURL+"/api/mcp/oauth/token", refForm, "application/x-www-form-urlencoded", nil)
 	if wRef.Code != http.StatusOK {
 		t.Fatalf("CIMD token refresh = %d: %s", wRef.Code, wRef.Body.String())
+	}
+}
+
+func TestMCPOAuthHighFrequencyWithCORSAndRateLimitResponse(t *testing.T) {
+	setupOAuthTestRouter(t) // reset DB, rate limits, and enable MCP
+	gin.SetMode(gin.TestMode)
+
+	r := gin.New()
+	r.Use(security.NewCorsController(true, "").Middleware())
+	r.Use(api.IdentityMiddleware())
+	r.Use(api.PrivateSiteMiddleware())
+	r.GET("/api/mcp", HandleHTTP)
+	r.POST("/api/mcp", HandleHTTP)
+
+	user, err := accounts.CreateAccount("oauth-burst-admin", "Strong-password1")
+	if err != nil {
+		t.Fatalf("create account: %v", err)
+	}
+	_, apiKeySecret, err := accounts.CreateAPIKey(accounts.CreateAPIKeyInput{
+		UserUUID: user.UUID,
+		Name:     "Burst Regular Key",
+		Scopes:   []string{rpc.ScopeNodesRead},
+	})
+	if err != nil {
+		t.Fatalf("create api key: %v", err)
+	}
+
+	const (
+		baseURL     = "https://panel.test"
+		resourceURL = baseURL + "/api/mcp"
+	)
+	_, accessToken, _, err := accounts.CreateMCPOAuthGrant(accounts.CreateMCPOAuthGrantInput{
+		ClientID:   "kmc_burstclient",
+		ClientName: "Burst Client",
+		UserUUID:   user.UUID,
+		Resource:   resourceURL,
+		Scopes:     []string{rpc.ScopeNodesRead},
+	})
+	if err != nil {
+		t.Fatalf("create oauth grant: %v", err)
+	}
+
+	// 40 consecutive valid requests with Origin header previously triggered a 401
+	// lockout at request #16 because both CORS and IdentityMiddleware recorded failures.
+	for i := 0; i < 40; i++ {
+		w := doJSONReq(r, http.MethodPost, resourceURL, map[string]any{
+			"jsonrpc": "2.0", "id": i + 1, "method": "ping",
+		}, map[string]string{
+			"Authorization": "Bearer " + accessToken,
+			"Origin":        "https://gemini.google.com",
+		})
+		if w.Code != http.StatusOK {
+			t.Fatalf("request %d = %d: %s", i+1, w.Code, w.Body.String())
+		}
+		if got := w.Header().Get("Access-Control-Allow-Origin"); got != "https://gemini.google.com" {
+			t.Fatalf("request %d Access-Control-Allow-Origin = %q, want https://gemini.google.com", i+1, got)
+		}
+		if got := w.Header().Get("Access-Control-Allow-Credentials"); got != "" {
+			t.Fatalf("request %d Access-Control-Allow-Credentials = %q, want empty", i+1, got)
+		}
+	}
+
+	// Lowercase "bearer " scheme works on /api/mcp.
+	wLower := doJSONReq(r, http.MethodPost, resourceURL, map[string]any{
+		"jsonrpc": "2.0", "id": 41, "method": "ping",
+	}, map[string]string{
+		"Authorization": "bearer " + accessToken,
+	})
+	if wLower.Code != http.StatusOK {
+		t.Fatalf("lowercase bearer ping = %d: %s", wLower.Code, wLower.Body.String())
+	}
+
+	// 30 invalid kmo_at_ tokens from a distinct IP return 401; subsequent call returns 429 with Retry-After
+	// instead of silent 401, while regular API keys from that IP stay usable.
+	const badIP = "203.0.113.88:12345"
+	doWithIP := func(auth string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, resourceURL, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", auth)
+		req.Header.Set("Origin", "https://gemini.google.com")
+		req.RemoteAddr = badIP
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w
+	}
+	for i := 0; i < 30; i++ {
+		if w := doWithIP("Bearer kmo_at_invalid000000000000000000000"); w.Code != http.StatusUnauthorized {
+			t.Fatalf("invalid attempt %d = %d, want 401", i+1, w.Code)
+		}
+	}
+	wLimited := doWithIP("Bearer " + accessToken)
+	if wLimited.Code != http.StatusTooManyRequests {
+		t.Fatalf("rate-limited request = %d, want 429: %s", wLimited.Code, wLimited.Body.String())
+	}
+	if wLimited.Header().Get("Retry-After") == "" {
+		t.Fatal("expected Retry-After header on 429 response")
+	}
+	if wAPIKey := doWithIP("Bearer " + apiKeySecret); wAPIKey.Code != http.StatusOK {
+		t.Fatalf("regular API key on OAuth-limited IP = %d, want 200: %s", wAPIKey.Code, wAPIKey.Body.String())
 	}
 }

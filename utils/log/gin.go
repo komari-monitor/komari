@@ -2,6 +2,7 @@ package logger
 
 import (
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -39,6 +40,9 @@ func GinLogger() gin.HandlerFunc {
 		}
 
 		switch {
+		case status == http.StatusMethodNotAllowed && c.Request.Method == http.MethodGet && path == "/api/mcp":
+			// Stateless Streamable HTTP MCP servers intentionally return 405 on GET SSE probes.
+			Info("gin", message)
 		case status >= 500:
 			Error("gin", message)
 		case status >= 400:

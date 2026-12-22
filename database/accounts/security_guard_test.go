@@ -172,3 +172,82 @@ func TestAPIKeyRateLimitAndRejectionAuditThrottling(t *testing.T) {
 		t.Fatal("expected rate-limited IP to be rejected before auth succeeds")
 	}
 }
+
+func TestMCPOAuthTokensDoNotPolluteAPIKeyRateLimit(t *testing.T) {
+	resetAccountsState(t)
+	db := dbcore.GetDBInstance()
+	_ = db.Where("1 = 1").Delete(&models.Log{}).Error
+
+	user, err := CreateAccount("oauth-guard", "Strong-password1")
+	if err != nil {
+		t.Fatalf("create account: %v", err)
+	}
+	_, apiKeySecret, err := CreateAPIKey(CreateAPIKeyInput{
+		UserUUID: user.UUID,
+		Name:     "Regular API Key",
+		Scopes:   []string{rpc.ScopeNodesRead},
+	})
+	if err != nil {
+		t.Fatalf("CreateAPIKey: %v", err)
+	}
+	_, accessToken, _, err := CreateMCPOAuthGrant(CreateMCPOAuthGrantInput{
+		ClientID:   "kmc_guardclient",
+		ClientName: "Guard Client",
+		UserUUID:   user.UUID,
+		Resource:   "https://panel.test/api/mcp",
+		Scopes:     []string{rpc.ScopeNodesRead},
+	})
+	if err != nil {
+		t.Fatalf("CreateMCPOAuthGrant: %v", err)
+	}
+
+	const clientIP = "198.51.100.77"
+	// AuthenticateAPIKey must skip kmo_at_ tokens without counting failures.
+	for i := 0; i < 40; i++ {
+		if _, ok := AuthenticateAPIKey("Bearer "+accessToken, clientIP, true); ok {
+			t.Fatal("expected AuthenticateAPIKey to reject MCP OAuth token")
+		}
+		if _, ok := AuthenticateAPIKey("Bearer  "+accessToken, clientIP, false); ok {
+			t.Fatal("expected AuthenticateAPIKey to reject whitespace-padded MCP OAuth token")
+		}
+	}
+	if limited, _ := CheckAPIKeyRateLimit(clientIP); limited {
+		t.Fatal("MCP OAuth tokens must not trigger apiKeyIPLimiter")
+	}
+	if limited, _ := CheckMCPOAuthRateLimit(clientIP); limited {
+		t.Fatal("skipped kmo_at_ lookups in AuthenticateAPIKey must not trigger mcpOAuthIPLimiter")
+	}
+
+	// Valid lowercase "bearer " scheme succeeds for MCP OAuth.
+	if res, retryAfter, err := AuthenticateMCPOAuthAccessTokenChecked("bearer "+accessToken, clientIP, "https://panel.test/api/mcp", false); err != nil || retryAfter != 0 || res == nil {
+		t.Fatalf("lowercase bearer auth failed: res=%+v retryAfter=%d err=%v", res, retryAfter, err)
+	}
+
+	// Invalid MCP OAuth tokens only trip mcpOAuthIPLimiter, not apiKeyIPLimiter.
+	const noisyIP = "203.0.113.201"
+	for i := 0; i < 30; i++ {
+		if _, _, err := AuthenticateMCPOAuthAccessTokenChecked("Bearer kmo_at_invalidtoken000000000000000000", noisyIP, "https://panel.test/api/mcp", true); !errors.Is(err, ErrMCPOAuthInvalidGrant) {
+			t.Fatalf("attempt %d err = %v, want ErrMCPOAuthInvalidGrant", i+1, err)
+		}
+	}
+	if _, retryAfter, err := AuthenticateMCPOAuthAccessTokenChecked("Bearer "+accessToken, noisyIP, "https://panel.test/api/mcp", true); !errors.Is(err, ErrMCPOAuthRateLimited) || retryAfter <= 0 {
+		t.Fatalf("expected ErrMCPOAuthRateLimited with positive retryAfter, got retryAfter=%d err=%v", retryAfter, err)
+	}
+	// Second rate-limited call should stay throttled in audit log.
+	_, _, _ = AuthenticateMCPOAuthAccessTokenChecked("Bearer "+accessToken, noisyIP, "https://panel.test/api/mcp", true)
+
+	var logs []models.Log
+	if err := db.Where("uuid = ?", "mcp_oauth_ratelimit").Find(&logs).Error; err != nil {
+		t.Fatalf("query rate limit audit logs: %v", err)
+	}
+	if len(logs) != 1 || !strings.Contains(logs[0].Message, "rate-limited") {
+		t.Fatalf("expected 1 throttled rate-limited audit log, got %d: %+v", len(logs), logs)
+	}
+
+	if limited, _ := CheckAPIKeyRateLimit(noisyIP); limited {
+		t.Fatal("mcpOAuthIPLimiter must stay decoupled from apiKeyIPLimiter")
+	}
+	if _, ok := AuthenticateAPIKey("Bearer "+apiKeySecret, noisyIP, false); !ok {
+		t.Fatal("valid regular API key must not be blocked by mcpOAuthIPLimiter")
+	}
+}

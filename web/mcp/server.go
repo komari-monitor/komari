@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -81,13 +82,21 @@ func requireAPIKeyMeta(c *gin.Context) (*rpc.ContextMeta, bool) {
 		return meta, true
 	}
 	expectedResource := mcpResourceURL(c)
-	if res, ok := accounts.AuthenticateMCPOAuthAccessToken(c.GetHeader("Authorization"), c.ClientIP(), expectedResource, true); ok {
+	res, retryAfter, err := accounts.AuthenticateMCPOAuthAccessTokenChecked(c.GetHeader("Authorization"), c.ClientIP(), expectedResource, true)
+	if err == nil && res != nil {
 		if meta == nil {
 			meta = &rpc.ContextMeta{}
 		}
 		meta.Principal = rpc.NewScopedAPIKeyPrincipalWithMasking(res.ID, "MCP OAuth: "+res.ClientName, res.Scopes, res.DataMasking)
 		meta.Permission = rpc.RoleAdmin
 		return meta, true
+	}
+	if errors.Is(err, accounts.ErrMCPOAuthRateLimited) {
+		if retryAfter > 0 {
+			c.Header("Retry-After", strconv.Itoa(retryAfter))
+		}
+		c.JSON(http.StatusTooManyRequests, rpc.ErrorResponse(nil, rpc.InvalidRequest, "too many invalid OAuth token attempts; retry later", nil))
+		return nil, false
 	}
 	c.Header("WWW-Authenticate", mcpWWWAuthenticateHeader(c))
 	c.JSON(http.StatusUnauthorized, rpc.ErrorResponse(nil, rpc.Unauthenticated, "valid API key or OAuth access token required in Authorization: Bearer <token>", nil))

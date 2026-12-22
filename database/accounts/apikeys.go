@@ -292,12 +292,17 @@ func AuthenticateAPIKey(authHeader, clientIP string, recordUsage bool) (*APIKeyA
 	if !strings.HasPrefix(authHeader, bearerPrefix) {
 		return nil, false
 	}
+	rawToken := authHeader[len(bearerPrefix):]
+	if strings.HasPrefix(strings.TrimSpace(rawToken), MCPOAuthAccessTokenPrefix) {
+		// MCP OAuth tokens are stored separately and validated on /api/mcp;
+		// skip api_keys lookup and never count them against apiKeyIPLimiter.
+		return nil, false
+	}
 	if clientIP != "" {
 		if limited, _ := CheckAPIKeyRateLimit(clientIP); limited {
 			return nil, false
 		}
 	}
-	rawToken := authHeader[len(bearerPrefix):]
 	if len(rawToken) < 12 {
 		if clientIP != "" {
 			RecordAPIKeyFailure(clientIP)
