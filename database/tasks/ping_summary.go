@@ -41,7 +41,7 @@ type PingSummary struct {
 }
 
 type pingClientAccumulator struct {
-	total, loss, min, max int
+	total, loss, valid, min, max int
 }
 
 type pingTaskAccumulator struct {
@@ -73,17 +73,18 @@ func SummarizePingRecords(recs []models.PingRecord) PingSummary {
 			ts.loss++
 			continue
 		}
-		if cs.min == 0 || r.Value < cs.min {
+		if cs.valid == 0 || r.Value < cs.min {
 			cs.min = r.Value
 		}
+		cs.valid++
 		if r.Value > cs.max {
 			cs.max = r.Value
 		}
-		ts.valid++
 		ts.sum += r.Value
-		if ts.min == 0 || r.Value < ts.min {
+		if ts.valid == 0 || r.Value < ts.min {
 			ts.min = r.Value
 		}
+		ts.valid++
 		if r.Value > ts.max {
 			ts.max = r.Value
 		}
