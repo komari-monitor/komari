@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -197,5 +198,32 @@ func TestStopCleanupPreventsRemoval(t *testing.T) {
 	TerminalSessionsMutex.Unlock()
 	if !present {
 		t.Fatal("stopCleanup did not cancel the retention timer")
+	}
+}
+
+func TestSanitizeTerminalCwd(t *testing.T) {
+	if got := sanitizeTerminalCwd(""); got != "" {
+		t.Fatalf("expected empty cwd, got %q", got)
+	}
+	if got := sanitizeTerminalCwd("   /var/log  "); got != "/var/log" {
+		t.Fatalf("expected trimmed cwd, got %q", got)
+	}
+	if got := sanitizeTerminalCwd("/tmp\x00evil"); got != "" {
+		t.Fatalf("expected nul-containing cwd to be rejected, got %q", got)
+	}
+	if got := sanitizeTerminalCwd(strings.Repeat("a", maxTerminalCwdLength+1)); got != "" {
+		t.Fatalf("expected oversized cwd to be rejected, got %q", got)
+	}
+}
+
+func TestSessionCwd(t *testing.T) {
+	resetTerminalSessions(t)
+	if got := sessionCwd("missing"); got != "" {
+		t.Fatalf("expected empty cwd for missing session, got %q", got)
+	}
+	s := newSession(t, "session-cwd", "owner-uuid", "client-a")
+	s.Cwd = "/opt/app"
+	if got := sessionCwd("session-cwd"); got != "/opt/app" {
+		t.Fatalf("expected /opt/app, got %q", got)
 	}
 }

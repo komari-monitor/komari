@@ -38,11 +38,22 @@ func parseTerminalRetentionQuery(values ...string) time.Duration {
 	return 0
 }
 
-func dispatchTerminalRequest(uuid, id string, shellIntegration bool, retentionSeconds int) bool {
+const maxTerminalCwdLength = 4096
+
+func sanitizeTerminalCwd(raw string) string {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" || len(cleaned) > maxTerminalCwdLength || strings.ContainsRune(cleaned, 0) {
+		return ""
+	}
+	return cleaned
+}
+
+func dispatchTerminalRequest(uuid, id string, shellIntegration bool, retentionSeconds int, cwd string) bool {
 	return agent_runtime.DispatchV2Event(uuid, v2.MethodAgentTerminal, v2.TerminalRequestParams{
 		RequestID:        id,
 		ShellIntegration: &shellIntegration,
 		RetentionSeconds: retentionSeconds,
+		Cwd:              sanitizeTerminalCwd(cwd),
 	})
 }
 
@@ -110,7 +121,7 @@ func RequestTerminal(c *gin.Context) {
 			return
 		}
 		notifyAssigned(conn, id)
-		if !hasAgent && !hasAttachedAgent(id) && !dispatchTerminalRequest(uuid, id, sessionShellIntegrationEnabled(id), sessionRetentionSeconds(id)) {
+		if !hasAgent && !hasAttachedAgent(id) && !dispatchTerminalRequest(uuid, id, sessionShellIntegrationEnabled(id), sessionRetentionSeconds(id), sessionCwd(id)) {
 			closeSession(id)
 			return
 		}
@@ -122,6 +133,7 @@ func RequestTerminal(c *gin.Context) {
 	id = utils.GenerateRandomString(32)
 	shellIntegration := parseShellIntegrationQuery(c.Query("shell_integration"))
 	retention := parseTerminalRetentionQuery(c.Query("keepalive_seconds"), c.Query("retention_seconds"))
+	cwd := sanitizeTerminalCwd(c.Query("cwd"))
 	session := &TerminalSession{
 		UserUUID:         userID,
 		UUID:             uuid,
@@ -132,6 +144,7 @@ func RequestTerminal(c *gin.Context) {
 		CreatedAt:        time.Now(),
 		ShellIntegration: &shellIntegration,
 		Retention:        retention,
+		Cwd:              cwd,
 	}
 
 	TerminalSessionsMutex.Lock()
@@ -144,7 +157,7 @@ func RequestTerminal(c *gin.Context) {
 	go pumpBrowserFrames(id, conn)
 	// assigned 让浏览器先拿到 request_id，此后任何一侧掉线都能用它重连。
 	notifyAssigned(conn, id)
-	if !dispatchTerminalRequest(uuid, id, shellIntegration, session.retentionSeconds()) {
+	if !dispatchTerminalRequest(uuid, id, shellIntegration, session.retentionSeconds(), cwd) {
 		closeSession(id)
 		return
 	}

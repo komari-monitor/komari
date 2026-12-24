@@ -185,6 +185,7 @@ type TerminalRequestParams struct {
 	RequestID        string `json:"request_id"`
 	ShellIntegration *bool  `json:"shell_integration,omitempty"`
 	RetentionSeconds int    `json:"retention_seconds,omitempty"`
+	Cwd              string `json:"cwd,omitempty"`
 }
 
 type StartupConfigParams struct {

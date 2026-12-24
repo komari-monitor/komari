@@ -591,7 +591,7 @@ func OpenHeadless(ctx context.Context, opts OpenHeadlessOptions) (HeadlessSessio
 	TerminalSessions[id] = session
 	TerminalSessionsMutex.Unlock()
 
-	if !dispatchTerminalRequest(clientUUID, id, shellIntegration, session.retentionSeconds()) {
+	if !dispatchTerminalRequest(clientUUID, id, shellIntegration, session.retentionSeconds(), "") {
 		closeSession(id)
 		return HeadlessSessionSnapshot{}, errors.New("client offline or terminal dispatch rejected")
 	}

@@ -22,6 +22,7 @@ type TerminalSession struct {
 	Forwarding       bool
 	ShellIntegration *bool
 	Retention        time.Duration
+	Cwd              string
 	// browserPump / agentPump 确保同一条 SafeConn 至多只启动一个读循环协程；
 	// forwardStop 在单边断线或正常结束时关闭，唤醒当前活跃的 ForwardTerminal。
 	browserPump *connection.SafeConn
@@ -302,7 +303,7 @@ func suspendSide(id string, conn *connection.SafeConn, matchBrowser bool) {
 	}
 	// 浏览器/无头会话仍在线而被控端掉线时，主动重发终端请求唤醒被控端（兼容不自动重连的旧版 Agent）。
 	if clientUUID != "" {
-		dispatchTerminalRequest(clientUUID, id, shellIntegration, retentionSec)
+		dispatchTerminalRequest(clientUUID, id, shellIntegration, retentionSec, sessionCwd(id))
 	}
 }
 
@@ -323,6 +324,15 @@ func sessionRetentionSeconds(id string) int {
 	TerminalSessionsMutex.Lock()
 	defer TerminalSessionsMutex.Unlock()
 	return TerminalSessions[id].retentionSeconds()
+}
+
+func sessionCwd(id string) string {
+	TerminalSessionsMutex.Lock()
+	defer TerminalSessionsMutex.Unlock()
+	if s := TerminalSessions[id]; s != nil {
+		return s.Cwd
+	}
+	return ""
 }
 
 func suspendBrowser(id string, conn *connection.SafeConn) { suspendSide(id, conn, true) }
