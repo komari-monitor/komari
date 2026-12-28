@@ -457,7 +457,7 @@ func publicPingStatsFromAggregateGroups(entityID string, g publicPingMetricAggre
 		avg := weightedAvg(g.Avg[tid], true)
 		p50 := weightedAvg(g.P50[tid], true)
 		p99 := weightedAvg(g.P99[tid], true)
-		stddev := weightedAvg(g.StdDev[tid], false)
+		stddev := pooledPingStdDev(g.Avg[tid], g.StdDev[tid])
 		latest := latestPositive(g.Last[tid])
 		if latest == nil {
 			latest = latestPositive(g.Avg[tid])
@@ -699,6 +699,46 @@ func weightedAvg(pts []metricstore.AggregatePoint, skipNeg bool) *float64 {
 		return nil
 	}
 	v := sum / float64(count)
+	return &v
+}
+
+// Combine population variances with the between-bucket mean differences.
+func pooledPingStdDev(means, deviations []metricstore.AggregatePoint) *float64 {
+	type bucketKey struct {
+		bucket time.Time
+		series string
+	}
+	key := func(p metricstore.AggregatePoint) bucketKey {
+		id := p.SeriesIdentity
+		if id == nil {
+			id = metricstore.NewSeriesIdentity(p.EntityID, p.Tags)
+		}
+		return bucketKey{p.Bucket, id.Key()}
+	}
+	byBucket := make(map[bucketKey]metricstore.AggregatePoint, len(means))
+	for _, p := range means {
+		byBucket[key(p)] = p
+	}
+	var count, mean, m2 float64
+	for _, p := range deviations {
+		n := float64(p.ValidCount())
+		if n <= 0 {
+			continue
+		}
+		mp, ok := byBucket[key(p)]
+		if !ok || mp.ValidCount() != p.ValidCount() || mp.Value < 0 || p.Value < 0 {
+			return nil
+		}
+		delta := mp.Value - mean
+		nextCount := count + n
+		m2 += n*p.Value*p.Value + delta*delta*count*n/nextCount
+		mean += delta * n / nextCount
+		count = nextCount
+	}
+	if count == 0 {
+		return nil
+	}
+	v := math.Sqrt(max(0.0, m2/count))
 	return &v
 }
 

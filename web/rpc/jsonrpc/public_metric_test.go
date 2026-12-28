@@ -295,7 +295,7 @@ func TestPingStatsWeightBySuccessfulProbes(t *testing.T) {
 	result, err := metricstore.QueryMetrics(ctx, metricstore.MetricsQuery{
 		Store: store, Mode: metricstore.QuerySeries, Source: metricstore.SourceRollup,
 		Specs: []metricstore.MetricSpec{
-			{Name: metricstore.MetricPingLatency, Interval: time.Minute},
+			{Name: metricstore.MetricPingLatency, Interval: time.Minute, Aggregations: []metricstore.Aggregation{metricstore.AggAvg, metricstore.AggStdDev}},
 			{Name: metricstore.MetricPingLoss, Interval: time.Minute},
 		},
 		Entities: metricstore.EntityScope{IDs: []string{"a"}}, Grouping: metricstore.GroupSeries,
@@ -309,8 +309,11 @@ func TestPingStatsWeightBySuccessfulProbes(t *testing.T) {
 	if len(stats) != 1 || stats[0].Total != 9 || stats[0].Valid != 4 || stats[0].Avg == nil || *stats[0].Avg != 117 {
 		t.Fatalf("want (168 + 3*100)/4 = 117 ms from 4/9 valid probes, got %+v", stats)
 	}
+	if stats[0].StdDev == nil || math.Abs(*stats[0].StdDev-math.Sqrt(867)) > 1e-9 {
+		t.Fatalf("want population stddev sqrt(867) over 168,100,100,100, got %+v", stats)
+	}
 	for _, series := range result.Filled {
-		if series.MetricName == metricstore.MetricPingLatency {
+		if series.MetricName == metricstore.MetricPingLatency && series.Aggregation == metricstore.AggAvg {
 			if len(series.Points) != 3 || series.Points[0].Value == nil || *series.Points[0].Value != 168 || series.Points[2].Value != nil {
 				t.Fatalf("unexpected chart values: %+v", series.Points)
 			}
