@@ -62,7 +62,7 @@ func peekTerminatedSession(id string, hasAuth bool, authUUID string) bool {
 	if !ok {
 		return false
 	}
-	if hasAuth && authUUID != "" && authUUID != entry.uuid {
+	if !hasAuth || authUUID == "" || authUUID != entry.uuid {
 		return false
 	}
 	return true

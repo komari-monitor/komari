@@ -121,9 +121,9 @@ func TestRedactSessionsEnvSecretsIPv6AndDBKV(t *testing.T) {
 	}
 
 	// 2. Underscore-prefixed env secrets & headers & query params & IPv6 literals in freeform text.
-	envText := "DB_PASSWORD=hunter2\nexport GITHUB_TOKEN=\"ghp_secret999\"\nOPENAI_API_KEY=sk-proj-abc\nCLIENT_SECRET_KEY=topsec\nAWS_ACCESS_KEY_ID=AKIA123456\nX-API-Key: hdrsecret\nurl=https://a.test/cb?access_token=qtok123&ok=1\nmax_tokens=4096 password_enabled=true\npeer=http://[2001:db8:85a3::1]:8080 local=::1 time=12:34:56 ns=std::bad mapped=::ffff:203.0.113.9"
+	envText := "DB_PASSWORD=hunter2\nexport GITHUB_TOKEN=\"ghp_secret999\"\nOPENAI_API_KEY=sk-proj-abc\nCLIENT_SECRET_KEY=topsec\nAWS_ACCESS_KEY_ID=AKIA123456\nX-API-Key: hdrsecret\nurl=https://a.test/cb?access_token=qtok123&ok=1\nTerminal session: client=n1, terminal_id=liveTermSecret987, status=active\nmax_tokens=4096 password_enabled=true\npeer=http://[2001:db8:85a3::1]:8080 local=::1 time=12:34:56 ns=std::bad mapped=::ffff:203.0.113.9"
 	redactedEnv := redactFreeformText(envText)
-	if containsAny(redactedEnv, "hunter2", "ghp_secret999", "sk-proj-abc", "topsec", "AKIA123456", "hdrsecret", "qtok123", "2001:db8:85a3::1", "203.0.113.9") {
+	if containsAny(redactedEnv, "hunter2", "ghp_secret999", "sk-proj-abc", "topsec", "AKIA123456", "hdrsecret", "qtok123", "liveTermSecret987", "2001:db8:85a3::1", "203.0.113.9") {
 		t.Fatalf("freeform redaction leaked sensitive material: %s", redactedEnv)
 	}
 	for _, want := range []string{"&ok=1", "max_tokens=4096", "password_enabled=true", "local=::1", "time=12:34:56", "ns=std::bad", "2001:*:*:*:*:*:*:*", "203.*.*.*"} {

@@ -16,7 +16,7 @@ var (
 	pemPrivateKeyPattern = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	bearerSecretPattern  = regexp.MustCompile(`(?i)\b(Bearer)\s+[A-Za-z0-9._\-~+/=]{8,}`)
 	komariKeyPattern     = regexp.MustCompile(`\bkmk_[A-Za-z0-9]{8,}\b`)
-	kvSecretPattern      = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_])([A-Za-z0-9_-]*(?:password|passwd|pwd|secret|api_key|api-key|apikey|access_key|access-key|private_key|private-key|auth_key|auth-key|signing_key|signing-key|session_id|session-id|token|authorization|cookie|passphrase)(?:[_-](?:key|value|hash|secret|token|id))?)(["']?\s*[:=]\s*)('[^']*'|"[^"]*"|[^\s,;)"'}\]&]+)`)
+	kvSecretPattern      = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_])([A-Za-z0-9_-]*(?:password|passwd|pwd|secret|api_key|api-key|apikey|access_key|access-key|private_key|private-key|auth_key|auth-key|signing_key|signing-key|session_id|session-id|terminal_id|terminal-id|token|authorization|cookie|passphrase)(?:[_-](?:key|value|hash|secret|token|id))?)(["']?\s*[:=]\s*)('[^']*'|"[^"]*"|[^\s,;)"'}\]&]+)`)
 	ipv4LiteralPattern   = regexp.MustCompile(`\b(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\b`)
 	ipv6CandidatePattern = regexp.MustCompile(`(?i)(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){0,3}(?:%[A-Za-z0-9_.-]+)?`)
 )
@@ -206,7 +206,7 @@ func isMaskedSecretKey(lowerKey string) bool {
 		return true
 	}
 	switch lowerKey {
-	case "session", "session_id", "key_prefix", "key_last4", "masked_key":
+	case "session", "session_id", "terminal_id", "key_prefix", "key_last4", "masked_key":
 		return true
 	default:
 		return false

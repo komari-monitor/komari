@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/komari-monitor/komari/pkg/rpc"
+	"github.com/komari-monitor/komari/web/api"
 )
 
 // buildTestEngine registers every production route exactly once so the route
@@ -180,6 +182,40 @@ func TestClientPrefixRejectsGuests(t *testing.T) {
 
 		if recorder.Code != http.StatusUnauthorized {
 			t.Errorf("%s %s returned %d for an anonymous caller, want 401",
+				route.Method, route.Path, recorder.Code)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no agent routes were registered")
+	}
+}
+
+// TestClientPrefixRejectsAdminAndAPIKey guards the agent route boundary:
+// admin sessions and scoped API keys (even system:read or full admin) must
+// never pass the /api/clients/* RequireRole(RoleClient) middleware.
+func TestClientPrefixRejectsAdminAndAPIKey(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	engine.Use(func(c *gin.Context) {
+		p := rpc.NewScopedAPIKeyPrincipal("key-readonly", "ReadOnly", []string{rpc.ScopeSystemRead})
+		api.SetPrincipal(c, p)
+		c.Set("role", p.PrimaryRole())
+		c.Next()
+	})
+	Register(engine)
+
+	checked := 0
+	for _, route := range engine.Routes() {
+		if !strings.HasPrefix(route.Path, "/api/clients/") || route.Path == "/api/clients/register" {
+			continue
+		}
+		checked++
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(route.Method, route.Path, nil)
+		engine.ServeHTTP(recorder, request)
+
+		if recorder.Code != http.StatusUnauthorized {
+			t.Errorf("%s %s returned %d for RoleAdmin/API-key caller, want 401",
 				route.Method, route.Path, recorder.Code)
 		}
 	}
