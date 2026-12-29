@@ -3,6 +3,7 @@ package metricstore
 import (
 	"cmp"
 	"context"
+	"math"
 	"slices"
 	"time"
 )
@@ -79,7 +80,7 @@ func (s *Store) SeriesBatch(ctx context.Context, query BatchSeriesQuery, now tim
 	}
 	for name, acc := range accs {
 		var loss map[rollupKey]*rollupAggState
-		if name == MetricPingLatency && slices.Contains(acc.spec.Aggregations, AggAvg) {
+		if name == MetricPingLatency && slices.ContainsFunc(acc.spec.Aggregations, excludesPingFailures) {
 			loss, err = s.pingLossBuckets(ctx, query, now, acc, accs[MetricPingLoss])
 			if err != nil {
 				return BatchSeriesResult{}, err
@@ -167,7 +168,7 @@ func (s *Store) scanSeriesBatch(ctx context.Context, query BatchSeriesQuery, now
 		}
 		g.metricNames[spec.MetricName] = struct{}{}
 		g.fields |= rollupFieldsForAggregations(spec.Aggregations)
-		if spec.MetricName == MetricPingLatency && slices.Contains(spec.Aggregations, AggAvg) {
+		if spec.MetricName == MetricPingLatency && slices.ContainsFunc(spec.Aggregations, excludesPingFailures) {
 			g.fields |= rollupReadMin
 		}
 	}
@@ -571,8 +572,8 @@ func (a *metricSeriesAcc) points(order Order, loss map[rollupKey]*rollupAggState
 				Bucket: fromMillis(k.bucket), EntityID: k.entityID, Tags: st.tags,
 				Value: val, Count: int(st.summary.count), SeriesIdentity: st.outputIdentity,
 			}
-			if agg == AggAvg && st.summary.min == -1 && loss[k] != nil {
-				point.excludePingFailures(st.summary, loss[k].summary)
+			if excludesPingFailures(agg) && st.summary.min == -1 && loss[k] != nil {
+				point.excludePingFailures(agg, st.summary, loss[k].summary)
 			}
 			pts = append(pts, point)
 		}
@@ -581,16 +582,25 @@ func (a *metricSeriesAcc) points(order Order, loss map[rollupKey]*rollupAggState
 	return out
 }
 
-// A failed probe contributes -1 to the stored sum. Keep Count for loss
-// reporting and keep the failure sentinel when no probe succeeded.
-func (p *AggregatePoint) excludePingFailures(latency, loss *rollupBucket) {
+func excludesPingFailures(agg Aggregation) bool {
+	return agg == AggAvg || agg == AggStdDev
+}
+
+// Failed probes contribute -1 to the sum and 1 to the sum of squares.
+// Keep Count for loss reporting and the failure sentinel when none succeeded.
+func (p *AggregatePoint) excludePingFailures(agg Aggregation, latency, loss *rollupBucket) {
 	lost := int(loss.sum)
 	if latency.count != loss.count || lost <= 0 || lost > p.Count || float64(lost) != loss.sum {
 		return
 	}
 	p.excluded = lost
 	if valid := p.ValidCount(); valid > 0 {
-		p.Value = (latency.sum + loss.sum) / float64(valid)
+		mean := (latency.sum + loss.sum) / float64(valid)
+		p.Value = mean
+		if agg == AggStdDev {
+			variance := max(0.0, (latency.sumSq-loss.sum)/float64(valid)-mean*mean)
+			p.Value = math.Sqrt(variance)
+		}
 	} else {
 		p.Value = -1
 	}

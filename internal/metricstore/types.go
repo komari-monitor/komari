@@ -281,7 +281,7 @@ func (q BatchQuery) normalized() BatchQuery {
 }
 
 type AggregatePoint struct {
-	// excluded counts failed ping samples omitted from a latency average.
+	// excluded counts failed ping samples omitted from a latency statistic.
 	// Count still reports the total number of probes, including failures.
 	excluded       int
 	Bucket         time.Time         `json:"bucket"`
@@ -292,7 +292,7 @@ type AggregatePoint struct {
 	SeriesIdentity *SeriesIdentity   `json:"-"`
 }
 
-// ValidCount is the weight to use when combining bucket averages.
+// ValidCount is the weight to use when combining bucket statistics.
 func (p AggregatePoint) ValidCount() int { return p.Count - p.excluded }
 
 type BatchSeriesSpec struct {
