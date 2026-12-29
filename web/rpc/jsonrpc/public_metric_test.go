@@ -263,6 +263,18 @@ func TestPublicPingStatsFromAggregateGroupsUsesTaskNamesAndLossMetric(t *testing
 	}
 }
 
+func TestPublicPingStatsVolatilityWithZeroMedian(t *testing.T) {
+	groups := publicPingMetricAggregateGroups{
+		Avg: map[string][]metricstore.AggregatePoint{"1": {{Count: 5, Value: 20}}},
+		P50: map[string][]metricstore.AggregatePoint{"1": {{Count: 5, Value: 0}}},
+		P99: map[string][]metricstore.AggregatePoint{"1": {{Count: 5, Value: 100}}},
+	}
+	stats := publicPingStatsFromAggregateGroups("node-a", groups, nil, nil)
+	if len(stats) != 1 || stats[0].P99P50Ratio != 10 {
+		t.Fatalf("want volatility 10 for P50=0 and P99=100, got %+v", stats)
+	}
+}
+
 func TestPingStatsWeightBySuccessfulProbes(t *testing.T) {
 	ctx := context.Background()
 	store, err := metricstore.Open(ctx, metricstore.DefaultStoreConfig(metricstore.DriverSQLite, filepath.Join(t.TempDir(), "ping.db")))

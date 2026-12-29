@@ -466,8 +466,8 @@ func publicPingStatsFromAggregateGroups(entityID string, g publicPingMetricAggre
 		if task, ok := taskMap[tid]; ok {
 			stat.Name, stat.Type, stat.Interval = task.Name, task.Type, task.Interval
 		}
-		if p50 != nil && p99 != nil && *p50 > 0 && *p99 >= *p50 {
-			stat.P99P50Ratio = (*p99 - *p50) / max(min(*p50, 50.0), 10.0)
+		if valid > 0 && p50 != nil && p99 != nil {
+			stat.P99P50Ratio = tasks.PingVolatility(*p50, *p99)
 		}
 		out = append(out, stat)
 	}

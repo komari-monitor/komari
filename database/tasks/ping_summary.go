@@ -35,6 +35,15 @@ type PingTaskSummary struct {
 	P99P50Ratio float64
 }
 
+// PingVolatility normalizes the P99–P50 spread by a baseline clamped to
+// 10–50 ms, so a valid zero median still captures latency spikes.
+func PingVolatility(p50, p99 float64) float64 {
+	if p50 >= 0 && p99 >= p50 {
+		return (p99 - p50) / max(min(p50, 50.0), 10.0)
+	}
+	return 0
+}
+
 // PingSummary aggregates records once so legacy and public ping handlers only
 // differ in response shape.
 type PingSummary struct {
@@ -144,15 +153,12 @@ func summarizePingBuckets(buckets []metricstore.PingBucket) PingSummary {
 			loss = float64(v.loss) / float64(v.total) * 100
 		}
 		avg, p50, p99 := 0, 0, 0
+		ratio := 0.0
 		if v.valid > 0 {
 			avg = int(v.sum / int64(v.valid))
 			p50 = int(math.Round(v.distribution.PingQuantile(.5)))
 			p99 = int(math.Round(v.distribution.PingQuantile(.99)))
-		}
-		ratio := 0.0
-		if p50 > 0 && p99 >= p50 {
-			adjustedBase := math.Max(math.Min(float64(p50), 50.0), 10.0)
-			ratio = float64(p99-p50) / adjustedBase
+			ratio = PingVolatility(float64(p50), float64(p99))
 		}
 		out.Tasks[id] = PingTaskSummary{
 			Total: v.total, Loss: v.loss, Valid: v.valid, Min: v.min, Max: v.max,
