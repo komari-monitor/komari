@@ -67,6 +67,7 @@ func (p *httpProvider) GetGeoInfo(ip net.IP) (*GeoInfo, error) {
 var (
 	internetDataBaseURL = "https://api.internetdata.io"
 	ip2locationAPIURL   = "https://api.ip2location.io/"
+	ipwhoOrgBaseURL     = "https://api.ipwho.org"
 )
 
 var httpProviders = map[string]*httpProvider{
@@ -186,6 +187,46 @@ var httpProviders = map[string]*httpProvider{
 				name = *r.CountryName
 			}
 			return &GeoInfo{ISOCode: *r.CountryCode, Name: name}, nil
+		},
+	},
+	"ipwhoorg": {
+		name: "ipwho.org",
+		url:  func(ip string) string { return ipwhoOrgBaseURL + "/ip/" + ip },
+		headers: func(req *http.Request) {
+			if key := strings.TrimSpace(os.Getenv("KOMARI_IPWHOORG_API_KEY")); key != "" {
+				req.Header.Set("X-API-Key", key)
+			}
+		},
+		parse: func(ip string, status int, dec *json.Decoder) (*GeoInfo, error) {
+			var r struct {
+				Success bool   `json:"success"`
+				Message string `json:"message"`
+				Error   string `json:"error"`
+				Data    struct {
+					GeoLocation struct {
+						Country     string `json:"country"`
+						CountryCode string `json:"countryCode"`
+					} `json:"geoLocation"`
+				} `json:"data"`
+			}
+			if err := dec.Decode(&r); err != nil {
+				return nil, fmt.Errorf("failed to decode ipwho.org response (status %d): %w", status, err)
+			}
+			if r.Error == "missing_api_key" {
+				return nil, fmt.Errorf("ipwho.org requires an API key: set the KOMARI_IPWHOORG_API_KEY environment variable")
+			}
+			if status != http.StatusOK || !r.Success {
+				return nil, fmt.Errorf("ipwho.org returned an error (status %d): %s%s", status, r.Error, r.Message)
+			}
+			geo := r.Data.GeoLocation
+			if len(geo.CountryCode) != 2 {
+				return nil, fmt.Errorf("ipwho.org has no country for %s", ip)
+			}
+			name := geo.Country
+			if name == "" {
+				name = geo.CountryCode
+			}
+			return &GeoInfo{ISOCode: geo.CountryCode, Name: name}, nil
 		},
 	},
 }
