@@ -327,6 +327,105 @@ func TestExtractClientTokenRestoresBody(t *testing.T) {
 	}
 }
 
+type countingReadCloser struct {
+	r      io.Reader
+	readN  int64
+	closed bool
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.readN += int64(n)
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error {
+	c.closed = true
+	return nil
+}
+
+// TestExtractClientTokenCapsBodyReadAndPreservesStream ensures IdentityMiddleware
+// never buffers unbounded non-GET bodies into memory and still preserves the
+// complete stream for downstream handlers.
+func TestExtractClientTokenCapsBodyReadAndPreservesStream(t *testing.T) {
+	oversized := `{"token":"too-large","pad":"` + strings.Repeat("a", int(maxClientTokenBodyBytes)+128*1024) + `"}`
+	src := &countingReadCloser{r: strings.NewReader(oversized)}
+	c := newIdentityRequest(t, func(r *http.Request) {
+		r.Method = http.MethodPost
+		r.ContentLength = -1 // simulate chunked / unknown length body
+		r.Body = src
+	})
+
+	if got := extractClientToken(c); got != "" {
+		t.Fatalf("extractClientToken on oversized body = %q, want empty", got)
+	}
+	if src.readN > maxClientTokenBodyBytes+1 {
+		t.Fatalf("extractClientToken read %d bytes, want at most %d", src.readN, maxClientTokenBodyBytes+1)
+	}
+
+	restored, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		t.Fatalf("read restored oversized body: %v", err)
+	}
+	if err := c.Request.Body.Close(); err != nil {
+		t.Fatalf("close restored body: %v", err)
+	}
+	if !src.closed {
+		t.Fatal("underlying body Close() was not forwarded")
+	}
+	if string(restored) != oversized {
+		t.Fatalf("restored body length = %d, want %d", len(restored), len(oversized))
+	}
+
+	// Non-JSON content types, compressed bodies, and known-oversized Content-Length
+	// must not read a single byte from the body stream.
+	for _, tc := range []struct {
+		name   string
+		mutate func(*http.Request)
+	}{
+		{
+			name: "octet-stream",
+			mutate: func(r *http.Request) {
+				r.Header.Set("Content-Type", "application/octet-stream")
+			},
+		},
+		{
+			name: "multipart upload",
+			mutate: func(r *http.Request) {
+				r.Header.Set("Content-Type", "multipart/form-data; boundary=abc")
+			},
+		},
+		{
+			name: "gzip encoded",
+			mutate: func(r *http.Request) {
+				r.Header.Set("Content-Type", "application/json")
+				r.Header.Set("Content-Encoding", "gzip")
+			},
+		},
+		{
+			name: "known oversized content-length",
+			mutate: func(r *http.Request) {
+				r.ContentLength = maxClientTokenBodyBytes + 1
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := &countingReadCloser{r: strings.NewReader(`{"token":"should-not-read"}`)}
+			ctx := newIdentityRequest(t, func(r *http.Request) {
+				r.Method = http.MethodPost
+				r.Body = reader
+				tc.mutate(r)
+			})
+			if got := extractClientToken(ctx); got != "" {
+				t.Fatalf("token = %q, want empty", got)
+			}
+			if reader.readN != 0 {
+				t.Fatalf("read %d bytes from body, want 0", reader.readN)
+			}
+		})
+	}
+}
+
 // TestGetPrincipalRoundTrip covers the context helpers used by downstream
 // handlers and the RPC boundary.
 func TestGetPrincipalRoundTrip(t *testing.T) {

@@ -4,12 +4,30 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
+	"github.com/komari-monitor/komari/cmd/flags"
+	"github.com/komari-monitor/komari/database/dbcore"
 	v2 "github.com/komari-monitor/komari/protocol/v2"
 )
+
+func TestMain(m *testing.M) {
+	flags.DatabaseType = flags.DatabaseTypeSQLite
+	flags.DatabaseFile = "file:komari_web_api_client_test?mode=memory&cache=shared"
+	db := dbcore.GetDBInstance()
+	if sqlDB, err := db.DB(); err == nil {
+		sqlDB.SetMaxOpenConns(1)
+	}
+	os.Exit(m.Run())
+}
 
 func TestBindV2ParamsDirectRawMessage(t *testing.T) {
 	rawReport := json.RawMessage(`{"report":{"cpu":{"usage":33.5},"ram":{"total":1024,"used":512},"process":42},"ack_event_ids":["e1"]}`)
@@ -103,5 +121,86 @@ func TestReadMaybeCompressedBodyPooled(t *testing.T) {
 	got, err := readMaybeCompressedBody(plainReq)
 	if err != nil || !bytes.Equal(got, plainWant) {
 		t.Fatalf("plain read = (%q, %v), want %q", got, err, plainWant)
+	}
+}
+
+func TestReadMaybeCompressedBodyRejectsOversizedAndGzipBomb(t *testing.T) {
+	// 1. Plain body exceeding maxV2RPCPayloadBytes.
+	plainBig := bytes.Repeat([]byte("a"), int(maxV2RPCPayloadBytes)+1024)
+	plainReq := httptest.NewRequest(http.MethodPost, "/api/clients/v2/rpc", bytes.NewReader(plainBig))
+	if _, err := readMaybeCompressedBody(plainReq); !errors.Is(err, errV2PayloadTooLarge) {
+		t.Fatalf("oversized plain err = %v, want errV2PayloadTooLarge", err)
+	}
+
+	// 2. Small gzip bomb that decompresses beyond maxV2RPCPayloadBytes.
+	var gzBuf bytes.Buffer
+	zw := gzip.NewWriter(&gzBuf)
+	chunk := bytes.Repeat([]byte("0"), 64*1024)
+	for written := int64(0); written <= maxV2RPCPayloadBytes+64*1024; written += int64(len(chunk)) {
+		if _, err := zw.Write(chunk); err != nil {
+			t.Fatalf("gzip write: %v", err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	if int64(gzBuf.Len()) >= maxV2RPCPayloadBytes/10 {
+		t.Fatalf("expected small compressed payload, got %d bytes", gzBuf.Len())
+	}
+
+	gzReq := httptest.NewRequest(http.MethodPost, "/api/clients/v2/rpc", bytes.NewReader(gzBuf.Bytes()))
+	gzReq.Header.Set("Content-Encoding", "gzip")
+	if _, err := readMaybeCompressedBody(gzReq); !errors.Is(err, errV2PayloadTooLarge) {
+		t.Fatalf("gzip bomb err = %v, want errV2PayloadTooLarge", err)
+	}
+
+	// 3. UploadV2RPC returns 413 for authenticated agent sending oversized body.
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.POST("/api/clients/v2/rpc", func(c *gin.Context) {
+		c.Set("client_uuid", "agent-1")
+		UploadV2RPC(c)
+	})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/clients/v2/rpc", bytes.NewReader(gzBuf.Bytes()))
+	req.Header.Set("Content-Encoding", "gzip")
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("UploadV2RPC gzip bomb status = %d, want 413 (body=%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestWebSocketV2RPCEnforcesReadLimit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.GET("/api/clients/v2/rpc", func(c *gin.Context) {
+		c.Set("client_uuid", "agent-ws-limit-test")
+		WebSocketV2RPC(c)
+	})
+	srv := httptest.NewServer(router)
+	t.Cleanup(srv.Close)
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/clients/v2/rpc?token=tok"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial /api/clients/v2/rpc failed: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	// Valid small JSON-RPC request works.
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"jsonrpc":"2.0","id":"1","method":"agent.pull"}`)); err != nil {
+		t.Fatalf("write small v2 ws frame: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, msg, err := conn.ReadMessage(); err != nil || !strings.Contains(string(msg), `"result"`) {
+		t.Fatalf("small v2 ws reply = (%q, %v), want result", string(msg), err)
+	}
+
+	// Oversized frame exceeding maxV2RPCPayloadBytes causes server to drop the connection.
+	oversized := bytes.Repeat([]byte("x"), int(maxV2RPCPayloadBytes)+4096)
+	_ = conn.WriteMessage(websocket.TextMessage, oversized)
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := conn.ReadMessage(); err == nil {
+		t.Fatal("expected connection close after sending oversized frame to /api/clients/v2/rpc")
 	}
 }

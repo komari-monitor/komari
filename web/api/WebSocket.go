@@ -26,6 +26,10 @@ func EnableWebSocketCompression(upgrader *websocket.Upgrader) {
 	upgrader.EnableCompression = true
 }
 
+// DefaultWebSocketReadLimit caps inbound WebSocket messages across every
+// upgraded connection unless an endpoint explicitly overrides it via SetReadLimit.
+const DefaultWebSocketReadLimit int64 = 8 << 20 // 8 MiB
+
 var wsWriteBufferPool = &sync.Pool{}
 
 func UpgradeWebSocket(c *gin.Context, options ...WebSocketUpgradeOption) (*websocket.Conn, error) {
@@ -39,7 +43,12 @@ func UpgradeWebSocket(c *gin.Context, options ...WebSocketUpgradeOption) (*webso
 	for _, option := range options {
 		option(&upgrader)
 	}
-	return upgrader.Upgrade(c.Writer, c.Request, nil)
+	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
+	if err != nil {
+		return nil, err
+	}
+	conn.SetReadLimit(DefaultWebSocketReadLimit)
+	return conn, nil
 }
 
 // UpgradeSafeConn upgrades the request to a WebSocket and attaches the

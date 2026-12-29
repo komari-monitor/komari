@@ -89,6 +89,7 @@ func RequestTerminal(c *gin.Context) {
 			// 会话已过期或已被其他浏览器占用时也走 terminate，浏览器据此明确不再重连。
 			if api.IsWebSocketUpgrade(c) {
 				if conn, err := api.UpgradeSafeConn(c, api.EnableWebSocketCompression); err == nil {
+					conn.SetReadLimit(terminalMaxFrameBytes)
 					notifyTerminate(conn)
 					_ = conn.Close()
 					return
@@ -112,6 +113,7 @@ func RequestTerminal(c *gin.Context) {
 	if err != nil {
 		return
 	}
+	conn.SetReadLimit(terminalMaxFrameBytes)
 
 	if reattach {
 		_, hasAgent, ok := attachBrowserWithClientID(id, uuid, userID, isAPIKey, conn, clientID)

@@ -99,6 +99,18 @@ func headerOrQueryTwoFACode(c *gin.Context) string {
 	return ""
 }
 
+const (
+	// maxRPCRequestBodyBytes caps authenticated HTTP POST /api/rpc2 and bridged
+	// JSON-RPC bodies (sized to fit max 4 MiB base64 admin:fileWrite payloads).
+	maxRPCRequestBodyBytes int64 = 8 << 20 // 8 MiB
+	// maxAnonymousRPCRequestBodyBytes caps unauthenticated public /api/rpc2 HTTP bodies.
+	maxAnonymousRPCRequestBodyBytes int64 = 64 << 10 // 64 KiB
+	// maxRPCWSFrameBytes caps authenticated /api/rpc2 WebSocket frames.
+	maxRPCWSFrameBytes int64 = 8 << 20 // 8 MiB
+	// maxAnonymousRPCWSFrameBytes caps unauthenticated public /api/rpc2 WebSocket frames.
+	maxAnonymousRPCWSFrameBytes int64 = 64 << 10 // 64 KiB
+)
+
 func serveWebSocket(c *gin.Context) {
 	conn, err := api.UpgradeSafeConn(c, api.EnableWebSocketCompression)
 	if err != nil {
@@ -108,6 +120,11 @@ func serveWebSocket(c *gin.Context) {
 	defer conn.Close()
 
 	meta := buildContextMeta(c)
+	if meta == nil || meta.Principal == nil || meta.Principal.Type == rpc.PrincipalAnonymous {
+		conn.SetReadLimit(maxAnonymousRPCWSFrameBytes)
+	} else {
+		conn.SetReadLimit(maxRPCWSFrameBytes)
+	}
 	for {
 		var req rpc.JsonRpcRequest
 		if err := conn.ReadJSON(&req); err != nil {
@@ -130,8 +147,19 @@ func serveWebSocket(c *gin.Context) {
 }
 
 func servePost(c *gin.Context) {
+	meta := buildContextMeta(c)
+	maxBodyBytes := maxRPCRequestBodyBytes
+	if meta == nil || meta.Principal == nil || meta.Principal.Type == rpc.PrincipalAnonymous {
+		maxBodyBytes = maxAnonymousRPCRequestBodyBytes
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBodyBytes)
 	body, err := io.ReadAll(c.Request.Body)
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			c.JSON(http.StatusRequestEntityTooLarge, rpc.ErrorResponse(nil, rpc.InvalidRequest, "request body too large", nil))
+			return
+		}
 		c.JSON(http.StatusBadRequest, rpc.ErrorResponse(nil, rpc.ParseError, "read body error", err.Error()))
 		return
 	}
@@ -140,7 +168,6 @@ func servePost(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, jerr.Response())
 		return
 	}
-	meta := buildContextMeta(c)
 
 	responses := make([]*rpc.JsonRpcResponse, 0, len(requests))
 	for _, rreq := range requests {

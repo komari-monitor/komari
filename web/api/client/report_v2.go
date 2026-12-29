@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	logger "github.com/komari-monitor/komari/utils/log"
 	"io"
 	"net"
@@ -24,7 +25,16 @@ import (
 	"github.com/komari-monitor/komari/web/filemanager"
 )
 
-var gzipReaderPool sync.Pool
+const (
+	// maxV2RPCPayloadBytes caps both decoded HTTP POST bodies and inbound
+	// WebSocket frames on /api/clients/v2/rpc (including gzip decompression).
+	maxV2RPCPayloadBytes int64 = 8 << 20 // 8 MiB
+)
+
+var (
+	gzipReaderPool       sync.Pool
+	errV2PayloadTooLarge = errors.New("v2 rpc payload exceeds maximum allowed size")
+)
 
 type inboundV2Request struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -35,18 +45,23 @@ type inboundV2Request struct {
 
 func readMaybeCompressedBody(r *http.Request) ([]byte, error) {
 	defer r.Body.Close()
+	limitedRaw := io.LimitReader(r.Body, maxV2RPCPayloadBytes+1)
 	if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
 		zr, _ := gzipReaderPool.Get().(*gzip.Reader)
 		if zr == nil {
 			var err error
-			zr, err = gzip.NewReader(r.Body)
+			zr, err = gzip.NewReader(limitedRaw)
 			if err != nil {
 				return nil, err
 			}
-		} else if err := zr.Reset(r.Body); err != nil {
+		} else if err := zr.Reset(limitedRaw); err != nil {
 			return nil, err
 		}
-		data, err := io.ReadAll(zr)
+		data, err := io.ReadAll(io.LimitReader(zr, maxV2RPCPayloadBytes+1))
+		if int64(len(data)) > maxV2RPCPayloadBytes {
+			_ = zr.Close()
+			return nil, errV2PayloadTooLarge
+		}
 		if closeErr := zr.Close(); closeErr != nil && err == nil {
 			err = closeErr
 		}
@@ -57,7 +72,14 @@ func readMaybeCompressedBody(r *http.Request) ([]byte, error) {
 		}
 		return data, err
 	}
-	return io.ReadAll(r.Body)
+	data, err := io.ReadAll(limitedRaw)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxV2RPCPayloadBytes {
+		return nil, errV2PayloadTooLarge
+	}
+	return data, nil
 }
 
 func bindV2Params[T any](raw json.RawMessage, target *T) error {
@@ -160,19 +182,23 @@ func handleV2RPC(uuid string, req inboundV2Request, allowWait, markPresence bool
 }
 
 func UploadV2RPC(c *gin.Context) {
+	uuid, ok := clientUUIDFromContext(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, v2.Error(nil, -32001, "invalid token", nil))
+		return
+	}
 	bytesBody, err := readMaybeCompressedBody(c.Request)
 	if err != nil {
+		if errors.Is(err, errV2PayloadTooLarge) {
+			c.JSON(http.StatusRequestEntityTooLarge, v2.Error(nil, -32600, "request payload too large", nil))
+			return
+		}
 		c.JSON(http.StatusBadRequest, v2.Error(nil, -32700, "invalid compressed body", err.Error()))
 		return
 	}
 	var req inboundV2Request
 	if err := json.Unmarshal(bytesBody, &req); err != nil {
 		c.JSON(http.StatusBadRequest, v2.Error(nil, -32700, "parse error", err.Error()))
-		return
-	}
-	uuid, ok := clientUUIDFromContext(c)
-	if !ok {
-		c.JSON(http.StatusUnauthorized, v2.Error(req.ID, -32001, "invalid token", nil))
 		return
 	}
 	resp := handleV2RPC(uuid, req, true, true)
@@ -188,18 +214,18 @@ func WebSocketV2RPC(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "Require WebSocket upgrade"})
 		return
 	}
+	uuid, ok := clientUUIDFromContext(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, v2.Error(nil, -32001, "invalid token", nil))
+		return
+	}
 	conn, err := api.UpgradeSafeConn(c, api.EnableWebSocketCompression)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "Failed to upgrade to WebSocket." + err.Error()})
 		return
 	}
 	defer conn.Close()
-
-	uuid, ok := clientUUIDFromContext(c)
-	if !ok {
-		conn.WriteJSON(v2.Error(nil, -32001, "invalid token", nil))
-		return
-	}
+	conn.SetReadLimit(maxV2RPCPayloadBytes)
 	if oldConn, exists := agent_runtime.GetConnectedClients()[uuid]; exists {
 		go oldConn.Close()
 	}

@@ -1,11 +1,9 @@
 package api
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 
@@ -199,15 +197,8 @@ func getRecoveryCode(c *gin.Context) string {
 	if code := c.Query("recovery_code"); code != "" {
 		return code
 	}
-	if c.Request.Body == nil || c.Request.Method == http.MethodGet {
-		return ""
-	}
-	bodyBytes, err := io.ReadAll(c.Request.Body)
-	if err != nil {
-		return ""
-	}
-	c.Request.Body = io.NopCloser(bytes.NewReader(bodyBytes))
-	if len(bodyBytes) == 0 {
+	bodyBytes, ok := peekJSONObjectBody(c, maxSensitiveBodyPeekBytes)
+	if !ok {
 		return ""
 	}
 	var body map[string]interface{}
@@ -237,15 +228,8 @@ func get2FACode(c *gin.Context) string {
 			return code
 		}
 	}
-	if c.Request.Body == nil || c.Request.Method == http.MethodGet {
-		return ""
-	}
-	bodyBytes, err := io.ReadAll(c.Request.Body)
-	if err != nil {
-		return ""
-	}
-	c.Request.Body = io.NopCloser(bytes.NewReader(bodyBytes))
-	if len(bodyBytes) == 0 {
+	bodyBytes, ok := peekJSONObjectBody(c, maxSensitiveBodyPeekBytes)
+	if !ok {
 		return ""
 	}
 	var body map[string]interface{}

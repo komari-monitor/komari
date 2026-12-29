@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -193,6 +194,69 @@ func hasTempAccess(c *gin.Context) bool {
 	return err == nil && expireAt >= time.Now().Unix()
 }
 
+const (
+	// maxClientTokenBodyBytes caps how much of a non-GET request body
+	// IdentityMiddleware will peek for a legacy JSON {"token":...} credential.
+	maxClientTokenBodyBytes int64 = 64 << 10 // 64 KiB
+	// maxSensitiveBodyPeekBytes caps how much of a non-GET JSON body
+	// sensitive 2FA/recovery helpers will peek before restoring the stream.
+	maxSensitiveBodyPeekBytes int64 = 1 << 20 // 1 MiB
+)
+
+type restoredReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
+func mayCarryJSONBody(r *http.Request) bool {
+	if r == nil || r.Body == nil || r.Body == http.NoBody ||
+		r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("Content-Encoding")) != "" {
+		return false
+	}
+	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
+		mediaType, _, err := mime.ParseMediaType(ct)
+		if err != nil {
+			return false
+		}
+		mediaType = strings.ToLower(mediaType)
+		if mediaType != "application/json" && !strings.HasSuffix(mediaType, "+json") {
+			return false
+		}
+	}
+	return true
+}
+
+// peekJSONObjectBody reads at most maxBytes of c.Request.Body while restoring
+// the full unread stream via io.MultiReader so large or streaming requests are
+// never buffered into memory or truncated.
+func peekJSONObjectBody(c *gin.Context, maxBytes int64) ([]byte, bool) {
+	if c == nil || c.Request == nil || !mayCarryJSONBody(c.Request) {
+		return nil, false
+	}
+	if c.Request.ContentLength > maxBytes {
+		return nil, false
+	}
+	originalBody := c.Request.Body
+	prefix, err := io.ReadAll(io.LimitReader(originalBody, maxBytes+1))
+	if len(prefix) > 0 {
+		c.Request.Body = &restoredReadCloser{
+			Reader: io.MultiReader(bytes.NewReader(prefix), originalBody),
+			Closer: originalBody,
+		}
+	}
+	if err != nil || len(prefix) == 0 || int64(len(prefix)) > maxBytes {
+		return nil, false
+	}
+	trimmed := bytes.TrimSpace(prefix)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, false
+	}
+	return trimmed, true
+}
+
 func extractClientToken(c *gin.Context) string {
 	if token := c.Query("token"); token != "" {
 		return token
@@ -202,19 +266,15 @@ func extractClientToken(c *gin.Context) string {
 		return token
 	}
 
-	if c.Request.Method != http.MethodGet {
-		bodyBytes, err := io.ReadAll(c.Request.Body)
-		if err != nil {
-			return ""
-		}
-		c.Request.Body = io.NopCloser(bytes.NewReader(bodyBytes))
-
-		var body struct {
-			Token string `json:"token"`
-		}
-		if json.Unmarshal(bodyBytes, &body) == nil {
-			return body.Token
-		}
+	bodyBytes, ok := peekJSONObjectBody(c, maxClientTokenBodyBytes)
+	if !ok {
+		return ""
+	}
+	var body struct {
+		Token string `json:"token"`
+	}
+	if json.Unmarshal(bodyBytes, &body) == nil {
+		return body.Token
 	}
 	return ""
 }
