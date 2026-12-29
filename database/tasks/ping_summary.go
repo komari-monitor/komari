@@ -1,11 +1,13 @@
 package tasks
 
 import (
+	"context"
 	"math"
 	"sort"
 	"time"
 
 	"github.com/komari-monitor/komari/database/models"
+	"github.com/komari-monitor/komari/internal/metricstore"
 	"github.com/komari-monitor/komari/internal/sampling"
 )
 
@@ -40,59 +42,92 @@ type PingSummary struct {
 	Tasks   map[uint]PingTaskSummary
 }
 
-type pingClientAccumulator struct {
+type pingAccumulator struct {
 	total, loss, valid, min, max int
 }
 
-type pingTaskAccumulator struct {
-	total, loss, min, max, sum, valid int
-	latest                            int
-	latestTime                        time.Time
-	latencies                         []int
+func (a *pingAccumulator) add(b metricstore.PingBucket) {
+	n := b.ValidCount()
+	a.total += b.Latency.Count
+	a.loss += b.Latency.Count - n
+	if n == 0 {
+		return
+	}
+	if a.valid == 0 || b.Min < a.min {
+		a.min = b.Min
+	}
+	a.max = max(a.max, b.Max)
+	a.valid += n
 }
 
-// SummarizePingRecords computes client and task aggregates in one pass.
+type pingTaskAccumulator struct {
+	pingAccumulator
+	sum          int64
+	latest       int
+	latestTime   time.Time
+	distribution *metricstore.TDigest
+}
+
+// QueryPingRecords applies visibility once, before computing any statistics
+// or allocating the response's sampling budget.
+func QueryPingRecords(ctx context.Context, uuid string, taskID int, start, end time.Time, hidden map[string]bool) ([]models.PingRecord, PingSummary, error) {
+	buckets, err := metricstore.GetPingBuckets(ctx, uuid, taskID, start, end)
+	if err != nil {
+		return nil, PingSummary{}, err
+	}
+	records, summary := visiblePingSummary(buckets, hidden)
+	return records, summary, nil
+}
+
+func visiblePingSummary(buckets []metricstore.PingBucket, hidden map[string]bool) ([]models.PingRecord, PingSummary) {
+	visible := buckets[:0]
+	for _, b := range buckets {
+		if !hidden[b.Client] {
+			visible = append(visible, b)
+		}
+	}
+	records := make([]models.PingRecord, len(visible))
+	for i, b := range visible {
+		records[i] = b.Record()
+	}
+	return records, summarizePingBuckets(visible)
+}
+
+// SummarizePingRecords treats each raw record as one probe.
 func SummarizePingRecords(recs []models.PingRecord) PingSummary {
-	clients := make(map[string]*pingClientAccumulator)
+	buckets := make([]metricstore.PingBucket, len(recs))
+	for i, r := range recs {
+		buckets[i] = metricstore.PingBucket{
+			Client: r.Client, TaskID: r.TaskId, Time: r.Time, Last: r.Value,
+			Min: r.Value, Max: r.Value, Mean: float64(r.Value),
+			Latency: metricstore.AggregatePoint{Count: 1, Value: float64(r.Value)},
+		}
+	}
+	return summarizePingBuckets(buckets)
+}
+
+func summarizePingBuckets(buckets []metricstore.PingBucket) PingSummary {
+	clients := make(map[string]*pingAccumulator)
 	taskMap := make(map[uint]*pingTaskAccumulator)
-	for _, r := range recs {
-		cs := clients[r.Client]
+	for _, b := range buckets {
+		cs := clients[b.Client]
 		if cs == nil {
-			cs = &pingClientAccumulator{}
-			clients[r.Client] = cs
+			cs = &pingAccumulator{}
+			clients[b.Client] = cs
 		}
-		cs.total++
-		ts := taskMap[r.TaskId]
+		ts := taskMap[b.TaskID]
 		if ts == nil {
-			ts = &pingTaskAccumulator{latest: -1}
-			taskMap[r.TaskId] = ts
+			ts = &pingTaskAccumulator{latest: -1, distribution: metricstore.NewTDigest(0)}
+			taskMap[b.TaskID] = ts
 		}
-		ts.total++
-		if r.Value < 0 {
-			cs.loss++
-			ts.loss++
-			continue
+		cs.add(b)
+		ts.add(b)
+		ts.sum += int64(math.Round(b.Mean * float64(b.ValidCount())))
+		b.Latency.AddPingDistribution(ts.distribution)
+		if b.Last >= 0 && (ts.latestTime.IsZero() || b.Time.After(ts.latestTime)) {
+			ts.latestTime = b.Time
+			ts.latest = b.Last
 		}
-		if cs.valid == 0 || r.Value < cs.min {
-			cs.min = r.Value
-		}
-		cs.valid++
-		if r.Value > cs.max {
-			cs.max = r.Value
-		}
-		ts.sum += r.Value
-		if ts.valid == 0 || r.Value < ts.min {
-			ts.min = r.Value
-		}
-		ts.valid++
-		if r.Value > ts.max {
-			ts.max = r.Value
-		}
-		if ts.latestTime.IsZero() || r.Time.After(ts.latestTime) {
-			ts.latestTime = r.Time
-			ts.latest = r.Value
-		}
-		ts.latencies = append(ts.latencies, r.Value)
 	}
 
 	out := PingSummary{Clients: make(map[string]PingClientSummary, len(clients)), Tasks: make(map[uint]PingTaskSummary, len(taskMap))}
@@ -108,11 +143,12 @@ func SummarizePingRecords(recs []models.PingRecord) PingSummary {
 		if v.total > 0 {
 			loss = float64(v.loss) / float64(v.total) * 100
 		}
-		avg := 0
+		avg, p50, p99 := 0, 0, 0
 		if v.valid > 0 {
-			avg = v.sum / v.valid
+			avg = int(v.sum / int64(v.valid))
+			p50 = int(math.Round(v.distribution.PingQuantile(.5)))
+			p99 = int(math.Round(v.distribution.PingQuantile(.99)))
 		}
-		p50, p99 := pingPercentiles(v.latencies)
 		ratio := 0.0
 		if p50 > 0 && p99 >= p50 {
 			adjustedBase := math.Max(math.Min(float64(p50), 50.0), 10.0)
@@ -150,32 +186,4 @@ func SamplePingRecordsByTask(recs []models.PingRecord, maxCount int) []models.Pi
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Time.Before(out[j].Time) })
 	return out
-}
-
-func pingPercentiles(values []int) (int, int) {
-	if len(values) == 0 {
-		return 0, 0
-	}
-	sort.Ints(values)
-	return pingPercentile(values, 0.50), pingPercentile(values, 0.99)
-}
-
-func pingPercentile(values []int, percentile float64) int {
-	if len(values) == 0 {
-		return 0
-	}
-	if percentile <= 0 {
-		return values[0]
-	}
-	if percentile >= 1 {
-		return values[len(values)-1]
-	}
-	pos := float64(len(values)-1) * percentile
-	lo := int(math.Floor(pos))
-	hi := int(math.Ceil(pos))
-	if lo == hi {
-		return values[lo]
-	}
-	frac := pos - float64(lo)
-	return int(math.Round(float64(values[lo]) + (float64(values[hi])-float64(values[lo]))*frac))
 }

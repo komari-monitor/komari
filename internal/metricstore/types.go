@@ -284,6 +284,7 @@ type AggregatePoint struct {
 	// excluded counts failed ping samples omitted from a latency statistic.
 	// Count still reports the total number of probes, including failures.
 	excluded       int
+	distribution   *TDigest          // Successful ping samples, shared by this bucket’s percentile points.
 	Bucket         time.Time         `json:"bucket"`
 	EntityID       string            `json:"entity_id,omitempty"`
 	Tags           map[string]string `json:"tags,omitempty"`

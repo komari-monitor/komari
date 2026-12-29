@@ -808,7 +808,40 @@ func GetGPURecordsByClientAndTime(ctx context.Context, clientUUID string, start,
 	return out, nil
 }
 
+// PingBucket keeps the chart sample separate from the probes it represents.
+type PingBucket struct {
+	Client         string
+	TaskID         uint
+	Time           time.Time
+	Last, Min, Max int
+	Mean           float64
+	Latency        AggregatePoint // median with the successful latency distribution
+}
+
+func (b PingBucket) ValidCount() int {
+	if b.Latency.Value < 0 {
+		return 0
+	}
+	return b.Latency.ValidCount()
+}
+
+func (b PingBucket) Record() models.PingRecord {
+	return models.PingRecord{Client: b.Client, TaskId: b.TaskID, Time: b.Time, Value: b.Last}
+}
+
 func GetPingRecords(ctx context.Context, clientUUID string, taskID int, start, end time.Time) ([]models.PingRecord, error) {
+	buckets, err := GetPingBuckets(ctx, clientUUID, taskID, start, end)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]models.PingRecord, len(buckets))
+	for i, b := range buckets {
+		out[i] = b.Record()
+	}
+	return out, nil
+}
+
+func GetPingBuckets(ctx context.Context, clientUUID string, taskID int, start, end time.Time) ([]PingBucket, error) {
 	s := GetStore()
 	if s == nil {
 		return nil, fmt.Errorf("metric store not enabled")
@@ -816,8 +849,11 @@ func GetPingRecords(ctx context.Context, clientUUID string, taskID int, start, e
 	q := MetricsQuery{
 		Store: s, Mode: QuerySeries, Source: SourceRollup, CompactDefinitions: true,
 		Entities: EntityScope{All: clientUUID == ""},
-		Specs:    []MetricSpec{{Name: MetricPingLatency, Aggregations: []Aggregation{AggLast}}},
-		Start:    start, End: end, Order: OrderAsc, Grouping: GroupSeries,
+		Specs: []MetricSpec{
+			{Name: MetricPingLatency, Aggregations: []Aggregation{AggLast, AggMin, AggMax, AggAvg, AggP50}},
+			{Name: MetricPingLoss, Aggregations: []Aggregation{AggSum}},
+		},
+		Start: start, End: end, Order: OrderAsc, Grouping: GroupSeries,
 		Budget: PointBudget{PerSeries: 4000}, Rounding: RoundFloor, AllowMissing: true,
 	}
 	if clientUUID != "" {
@@ -830,14 +866,19 @@ func GetPingRecords(ctx context.Context, clientUUID string, taskID int, start, e
 	if err != nil {
 		return nil, err
 	}
-	pts := loaded.Values[MetricPingLatency][AggLast]
-	out := make([]models.PingRecord, 0, len(pts))
-	for _, p := range pts {
+	// All non-rate columns come from the same sorted keys in metricSeriesAcc.points.
+	cols := loaded.Values[MetricPingLatency]
+	out := make([]PingBucket, 0, len(cols[AggLast]))
+	for i, p := range cols[AggLast] {
 		var tid uint64
 		if raw, ok := p.Tags["task_id"]; ok {
 			fmt.Sscanf(raw, "%d", &tid)
 		}
-		out = append(out, models.PingRecord{Client: p.EntityID, TaskId: uint(tid), Time: p.Bucket.UTC(), Value: int(p.Value)})
+		out = append(out, PingBucket{
+			Client: p.EntityID, TaskID: uint(tid), Time: p.Bucket.UTC(), Last: int(p.Value),
+			Min: int(cols[AggMin][i].Value), Max: int(cols[AggMax][i].Value),
+			Mean: cols[AggAvg][i].Value, Latency: cols[AggP50][i],
+		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Time.After(out[j].Time) })
 	return out, nil

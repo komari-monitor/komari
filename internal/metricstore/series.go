@@ -39,6 +39,7 @@ type rollupRateSample struct {
 }
 
 type rollupAggState struct {
+	failed         int // number of failed probes in a ping latency group
 	outputIdentity *SeriesIdentity
 	summary        *rollupBucket
 	rateSamples    []rollupRateSample
@@ -143,7 +144,9 @@ func (s *Store) scanSeriesBatch(ctx context.Context, query BatchSeriesQuery, now
 			} else {
 				acc.needSummary = true
 			}
-			if isPercentile(agg) {
+			// A mixed ping bucket stores -1 as min. Its digest retains
+			// the fastest successful probe for min-only requests too.
+			if isPercentile(agg) || (spec.MetricName == MetricPingLatency && agg == AggMin) {
 				acc.needDigest = true
 			}
 		}
@@ -169,7 +172,10 @@ func (s *Store) scanSeriesBatch(ctx context.Context, query BatchSeriesQuery, now
 		g.metricNames[spec.MetricName] = struct{}{}
 		g.fields |= rollupFieldsForAggregations(spec.Aggregations)
 		if spec.MetricName == MetricPingLatency && slices.ContainsFunc(spec.Aggregations, excludesPingFailures) {
-			g.fields |= rollupReadMin
+			g.fields |= rollupReadMin | rollupReadMax
+			if acc.needDigest {
+				g.fields |= rollupReadDigest
+			}
 		}
 	}
 
@@ -551,6 +557,11 @@ func (a *metricSeriesAcc) points(order Order, loss map[rollupKey]*rollupAggState
 		sortSeriesKeys(rateKeys, order)
 	}
 
+	if a.spec.MetricName == MetricPingLatency {
+		for k, st := range a.groups {
+			st.preparePingStats(loss[k])
+		}
+	}
 	for _, agg := range a.spec.Aggregations {
 		if agg == AggRate {
 			pts := make([]AggregatePoint, 0, len(rateKeys))
@@ -565,15 +576,25 @@ func (a *metricSeriesAcc) points(order Order, loss map[rollupKey]*rollupAggState
 			continue
 		}
 		pts := make([]AggregatePoint, 0, len(keys))
+		frac, percentile := parsePercentile(agg)
+		pingPercentile := a.spec.MetricName == MetricPingLatency && percentile
 		for _, k := range keys {
 			st := a.groups[k]
-			val, _ := st.summary.value(agg)
+			var val float64
+			if pingPercentile && st.summary.digest != nil {
+				val = st.summary.digest.PingQuantile(frac)
+			} else {
+				val, _ = st.summary.value(agg)
+			}
 			point := AggregatePoint{
 				Bucket: fromMillis(k.bucket), EntityID: k.entityID, Tags: st.tags,
 				Value: val, Count: int(st.summary.count), SeriesIdentity: st.outputIdentity,
 			}
-			if excludesPingFailures(agg) && st.summary.min == -1 && loss[k] != nil {
-				point.excludePingFailures(agg, st.summary, loss[k].summary)
+			if st.failed > 0 && excludesPingFailures(agg) {
+				point.excludePingFailures(agg, st.summary, st.failed)
+			}
+			if pingPercentile {
+				point.distribution = st.summary.digest
 			}
 			pts = append(pts, point)
 		}
@@ -583,22 +604,27 @@ func (a *metricSeriesAcc) points(order Order, loss map[rollupKey]*rollupAggState
 }
 
 func excludesPingFailures(agg Aggregation) bool {
-	return agg == AggAvg || agg == AggStdDev
+	return agg == AggAvg || agg == AggStdDev || agg == AggMin || agg == AggMax || isPercentile(agg)
 }
 
 // Failed probes contribute -1 to the sum and 1 to the sum of squares.
 // Keep Count for loss reporting and the failure sentinel when none succeeded.
-func (p *AggregatePoint) excludePingFailures(agg Aggregation, latency, loss *rollupBucket) {
-	lost := int(loss.sum)
-	if latency.count != loss.count || lost <= 0 || lost > p.Count || float64(lost) != loss.sum {
+func (p *AggregatePoint) excludePingFailures(agg Aggregation, latency *rollupBucket, lost int) {
+	if lost <= 0 || lost > p.Count {
 		return
 	}
 	p.excluded = lost
 	if valid := p.ValidCount(); valid > 0 {
-		mean := (latency.sum + loss.sum) / float64(valid)
+		if agg == AggMin && latency.digest != nil && latency.digest.Count() > 0 {
+			p.Value = latency.digest.min
+		}
+		if agg != AggAvg && agg != AggStdDev {
+			return
+		}
+		mean := (latency.sum + float64(lost)) / float64(valid)
 		p.Value = mean
 		if agg == AggStdDev {
-			variance := max(0.0, (latency.sumSq-loss.sum)/float64(valid)-mean*mean)
+			variance := max(0.0, (latency.sumSq-float64(lost))/float64(valid)-mean*mean)
 			p.Value = math.Sqrt(variance)
 		}
 	} else {

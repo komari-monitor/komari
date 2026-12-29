@@ -239,7 +239,6 @@ func TestPublicPingStatsFromAggregateGroupsUsesTaskNamesAndLossMetric(t *testing
 		Loss: map[string][]metricstore.AggregatePoint{
 			"1": {{Bucket: base, Count: 4, Value: 0.25}},
 		},
-		LossAvailable: true,
 	}
 
 	stats := publicPingStatsFromAggregateGroups("node-a", groups, taskMap, nil)

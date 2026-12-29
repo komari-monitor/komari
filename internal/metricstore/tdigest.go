@@ -108,7 +108,10 @@ func (t *TDigest) process() {
 		proposed := cur.weight + next.weight
 		q := (weightBefore + proposed/2) / total
 		limit := 4 * total * q * (1 - q) / t.compression
-		if proposed <= limit || (limit < 1 && proposed <= 1) {
+		// Keep the -1 failure sentinel and the fastest successful ping
+		// separate when compacting mixed rollups.
+		boundary := t.min == -1 && (cur.mean == -1 || (len(merged) > 0 && merged[len(merged)-1].mean == -1))
+		if (!boundary || cur.mean == next.mean) && (proposed <= limit || (limit < 1 && proposed <= 1)) {
 			cur.mean += next.weight * (next.mean - cur.mean) / proposed
 			cur.weight = proposed
 		} else {

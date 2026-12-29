@@ -192,22 +192,10 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 		if taskId == 0 {
 			taskId = -1
 		}
-		recs, err := metricstore.GetPingRecords(ctx, params.UUID, taskId, startTime, endTime)
+		recs, summary, err := tasks.QueryPingRecords(ctx, params.UUID, taskId, startTime, endTime, hidden)
 		if err != nil {
 			return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch ping records", err.Error())
 		}
-		// hidden filter
-		if !isAdmin {
-			filtered := recs[:0]
-			for _, r := range recs {
-				if r.Client != "" && hidden[r.Client] {
-					continue
-				}
-				filtered = append(filtered, r)
-			}
-			recs = filtered
-		}
-
 		type RecordsResp struct {
 			TaskId uint      `json:"task_id,omitempty"`
 			Time   time.Time `json:"time"`
@@ -248,7 +236,6 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 			})
 		}
 
-		summary := tasks.SummarizePingRecords(recs)
 		if len(summary.Clients) > 0 {
 			response.BasicInfo = make([]ClientBasicInfo, 0, len(summary.Clients))
 			for client, st := range summary.Clients {

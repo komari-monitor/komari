@@ -401,16 +401,11 @@ func publicGetPingRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 		}
 	}
 
-	recs, err := metricstore.GetPingRecords(ctx, params.UUID, taskId, startTime, endTime)
+	recs, summary, err := tasks.QueryPingRecords(ctx, params.UUID, taskId, startTime, endTime, hiddenMap)
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch ping records: "+err.Error(), nil)
 	}
 
-	// Filter before sampling and statistics so hidden clients cannot affect
-	// public loss/latency summaries or consume the visible response budget.
-	if !isLogin {
-		recs = visiblePingRecords(recs, hiddenMap)
-	}
 	displayRecs := recs
 	if params.MaxCount > 0 && len(recs) > params.MaxCount {
 		displayRecs = tasks.SamplePingRecordsByTask(recs, params.MaxCount)
@@ -422,7 +417,6 @@ func publicGetPingRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 		response.Records = append(response.Records, recordsResp{Time: r.Time.UTC(), Value: r.Value, Client: r.Client, TaskId: r.TaskId})
 	}
 
-	summary := tasks.SummarizePingRecords(recs)
 	if len(summary.Clients) > 0 {
 		response.BasicInfo = make([]clientBasicInfo, 0, len(summary.Clients))
 		for client, stats := range summary.Clients {
