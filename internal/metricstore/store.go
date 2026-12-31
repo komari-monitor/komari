@@ -1380,8 +1380,8 @@ func Compact(ctx context.Context, now time.Time) (int, error) {
 }
 
 func CleanupExpired(ctx context.Context, now time.Time) (int64, error) {
-	if !compactOperations.TryAcquire(storeOperationGateWeight) {
-		return 0, ErrCompactInProgress
+	if err := acquireExclusive(ctx, compactOperations); err != nil {
+		return 0, fmt.Errorf("wait for metric compaction before retention cleanup: %w", err)
 	}
 	defer releaseExclusive(compactOperations)
 	if err := storeOperations.Acquire(ctx, 1); err != nil {

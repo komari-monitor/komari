@@ -263,9 +263,6 @@ func cleanupMetricStore(ctx context.Context) {
 	cleanupCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
 	deleted, err := metricstore.CleanupExpired(cleanupCtx, time.Now().UTC())
-	if errors.Is(err, metricstore.ErrCompactInProgress) {
-		return
-	}
 	if err != nil {
 		logger.Errorf("server", "Failed to clean expired metric data after deleting %d rows: %v", deleted, err)
 		return
