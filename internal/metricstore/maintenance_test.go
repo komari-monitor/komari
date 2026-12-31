@@ -3,6 +3,8 @@ package metricstore
 import (
 	"context"
 	"errors"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 )
@@ -89,8 +91,87 @@ func TestReclaimSpaceWaitsForStore(t *testing.T) {
 	if _, err := Compact(context.Background(), time.Now()); !errors.Is(err, ErrCompactInProgress) {
 		t.Fatalf("overlapping compact error = %v, want %v", err, ErrCompactInProgress)
 	}
-	if _, err := CleanupExpired(context.Background(), time.Now()); !errors.Is(err, ErrCompactInProgress) {
-		t.Fatalf("overlapping retention cleanup error = %v, want %v", err, ErrCompactInProgress)
+	cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancelCleanup()
+	if _, err := CleanupExpired(cleanupCtx, time.Now()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("retention cleanup behind compaction error = %v, want %v", err, context.DeadlineExceeded)
+	}
+}
+
+func TestRetentionCleanupWaitsForCompaction(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, DefaultStoreConfig(DriverSQLite, ":memory:"))
+	if err != nil {
+		t.Fatalf("open metric store: %v", err)
+	}
+	installTestStore(t, s)
+	if err := s.CreateMetric(ctx, Definition{Name: "retention.wait", Type: TypeGauge, RetentionDays: 1}); err != nil {
+		t.Fatalf("create metric: %v", err)
+	}
+	now := time.Date(2026, 7, 20, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-48 * time.Hour)
+	if err := s.WriteBatch(ctx, []Point{{MetricName: "retention.wait", EntityID: "node", Timestamp: old, Value: 1}}); err != nil {
+		t.Fatalf("write expired point: %v", err)
+	}
+	if _, err := s.Flush(ctx, now); err != nil {
+		t.Fatalf("flush expired point: %v", err)
+	}
+	rollupRows := func() int {
+		t.Helper()
+		var n int
+		if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+s.tables.rollups).Scan(&n); err != nil {
+			t.Fatalf("count rollup rows: %v", err)
+		}
+		return n
+	}
+	if n := rollupRows(); n == 0 {
+		t.Fatal("expired rollup rows missing before cleanup")
+	}
+
+	// One unit stays free so that TryAcquire(1) fails only once the cleanup is queued behind the gate.
+	held := storeOperationGateWeight - 1
+	if !compactOperations.TryAcquire(held) {
+		t.Fatal("acquire compact operation gate")
+	}
+	release := sync.OnceFunc(func() { compactOperations.Release(held) })
+	defer release()
+
+	type cleanupResult struct {
+		deleted int64
+		err     error
+	}
+	done := make(chan cleanupResult, 1)
+	go func() {
+		deleted, err := CleanupExpired(ctx, now)
+		done <- cleanupResult{deleted, err}
+	}()
+	timeout := time.After(5 * time.Second)
+	for compactOperations.TryAcquire(1) {
+		compactOperations.Release(1)
+		select {
+		case got := <-done:
+			t.Fatalf("retention cleanup returned while compaction held the gate: deleted = %d, err = %v", got.deleted, got.err)
+		case <-timeout:
+			t.Fatal("retention cleanup never waited for the compact gate")
+		default:
+			runtime.Gosched()
+		}
+	}
+
+	release()
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatalf("retention cleanup after compaction: %v", got.err)
+		}
+		if got.deleted == 0 {
+			t.Fatal("retention cleanup deleted no rows after compaction finished")
+		}
+	case <-timeout:
+		t.Fatal("retention cleanup did not resume after compaction released the gate")
+	}
+	if n := rollupRows(); n != 0 {
+		t.Fatalf("expired rollup rows after cleanup = %d, want 0", n)
 	}
 }
 
