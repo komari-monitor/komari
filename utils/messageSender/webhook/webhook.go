@@ -108,7 +108,8 @@ func (w *WebhookSender) createPOSTRequest(addition Addition, message, title stri
 }
 
 func (w *WebhookSender) createGETRequest(addition Addition, message, title string) (*http.Request, error) {
-	URL := w.replaceTemplate(addition.URL, message, title)
+	// 占位符的内容可能包含换行、空格、& 等字符，放入 URL 前需要编码
+	URL := w.replaceTemplate(addition.URL, escapeURLValue(message), escapeURLValue(title))
 	u, err := url.Parse(URL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid URL: %v", err)
@@ -134,6 +135,11 @@ func (w *WebhookSender) replaceTemplate(template, message, title string) string 
 	result = strings.ReplaceAll(result, "{{message}}", message)
 	result = strings.ReplaceAll(result, "{{title}}", title)
 	return result
+}
+
+// escapeURLValue 对占位符内容进行百分号编码，空格编码为 %20，因此在路径和查询参数中都有效
+func escapeURLValue(s string) string {
+	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
 }
 
 // replaceTemplateJSON 在 JSON 场景下替换占位符，使用 \uXXXX 形式进行转义（尤其换行/控制字符）
